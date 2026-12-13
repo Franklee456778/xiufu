@@ -1,0 +1,10 @@
+#!/bin/bash
+# 只在「从 stdin 读 rawvideo」时插一个透传记 md5，其余原样调用真 ffmpeg
+REAL=/opt/homebrew/bin/ffmpeg; args=("$@"); size=""; stdin=0
+for ((i=0;i<${#args[@]};i++)); do
+  [[ "${args[i]}" == "-s" ]] && size="${args[i+1]}"
+  [[ "${args[i]}" == "-i" && "${args[i+1]}" == "-" ]] && stdin=1
+done
+if [[ $stdin == 1 && -n "$size" && -n "$HASH_OUT" ]]; then
+  python3 "$(dirname "$0")/passhash.py" "$size" "$HASH_OUT" | "$REAL" "$@"
+else exec "$REAL" "$@"; fi

@@ -1,0 +1,245 @@
+"""安全加固回归测试：鉴权与跨站拦截、打开工程静态解析试验工序、路径穿越拦截、Lua 注入与 FFmpeg 滤镜元数据过滤。"""
+import json, os, subprocess
+
+import cv2, numpy as np, pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from xiufu import compose, frames, keying, ops, reference, review, sam, server
+from xiufu.project import Project, ProjectError
+
+
+def _video(path, n=6, size='160x90'):
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=24',
+                    '-frames:v', str(n), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path], check=True)
+    return path
+
+
+@pytest.fixture
+def proj(tmp_path):
+    d = tmp_path / '第15镜'; d.mkdir()
+    orig = _video(str(d / 'ZB_20260102_15镜.mp4'))
+    P = Project.create(str(d / '修复工程'), orig)
+    yield P, tmp_path
+    P.close()
+
+
+def test_local_only_and_token_auth(monkeypatch):
+    monkeypatch.setattr(server, 'E', server.Engine())
+    monkeypatch.setattr(server, 'SERVER_TOKEN', 'sec_tok_123')
+    c = TestClient(server.app)
+
+    assert c.get('/health').status_code == 403
+    assert c.get('/health', headers={'X-Xiufu-Token': 'wrong'}).status_code == 403
+    assert c.get('/health', headers={'X-Xiufu-Token': 'sec_tok_123'}).status_code == 200
+
+    # Origin userinfo@ 绕过、Origin: null、跨站 Sec-Fetch-Site 与 DNS 重绑定均应拒绝
+    h_ok = {'X-Xiufu-Token': 'sec_tok_123'}
+    assert c.get('/health', headers={**h_ok, 'Origin': 'http://localhost:80@evil.com'}).status_code == 403
+    assert c.get('/health', headers={**h_ok, 'Origin': 'null'}).status_code == 403
+    assert c.get('/health', headers={**h_ok, 'Sec-Fetch-Site': 'cross-site'}).status_code == 403
+    assert c.get('/health', headers={**h_ok, 'Host': 'evil.com:47821'}).status_code == 403
+    assert c.get('/health', headers={**h_ok, 'Origin': 'http://127.0.0.1:47821'}).status_code == 200
+
+    with pytest.raises(WebSocketDisconnect):
+        with c.websocket_connect('/events'):
+            pass
+    with c.websocket_connect('/events', headers=h_ok):
+        pass
+
+
+def test_static_ast_inspect_without_exec(proj):
+    P, tmp_path = proj
+    canary = tmp_path / 'PWNED'
+    os.makedirs(P.path('工序'), exist_ok=True)
+    with open(P.path('工序/危险试验.py'), 'w', encoding='utf-8') as f:
+        f.write(
+            f'open({str(canary)!r}, "w").write("boom")\n'
+            'from xiufu.ops import Op\n'
+            'class 工序(Op):\n'
+            '    阶段 = "增量"\n'
+            '    说明 = "静态解析不执行顶层代码"\n'
+            '    参数说明 = {"阈值": (0.5, "测试参数")}\n'
+        )
+    kinds = ops.describe(P.dir)
+    item = next(k for k in kinds if k['种类'] == '工程:危险试验')
+    assert item['阶段'] == '增量' and item['参数']['阈值']['默认'] == 0.5
+    assert not canary.exists()
+
+    # 工程状态 / problems 检查试验工序阶段时同样不执行顶层代码
+    P.data['工序'] = [{'编号': 1, '种类': '工程:危险试验', '参数': {}, '名字': '危险试验', '停用': False}]
+    pr = P.problems()
+    assert any('YUV 增量出片' in s for s in pr)
+    assert not canary.exists()
+
+
+def test_path_traversal_guards(proj):
+    P, tmp_path = proj
+    orig = P.data['原片']['文件']
+
+    # 1. 镜号穿越
+    with pytest.raises(ProjectError):
+        Project.create(str(tmp_path / '恶意工程'), orig, shot='../evil')
+    with pytest.raises(ProjectError):
+        P.apply('param_set', {'path': '镜号', 'value': '../../evil'})
+
+    # 2. 素材名穿越（登记、SAM、参考片、抠像）
+    m = np.zeros((6, 1, 90, 160), np.uint8)
+    mf = str(tmp_path / 'm.npy'); np.save(mf, m)
+    for bad in ('../evil', 'a/b', 'a\\b', '..'):
+        with pytest.raises(ProjectError):
+            P.apply('asset_add', {'name': bad, 'file': mf, 'crop': [0, 0, 160, 90], 'objects': ['x']})
+        with pytest.raises(ProjectError):
+            reference.job_args(P, bad, {'种类': '参考片', '文件': orig}, 'j1')
+
+    # 3. 试验工序路径穿越与软链逃逸
+    outside_py = tmp_path / 'outside.py'
+    outside_py.write_text('from xiufu.ops import Op\nclass 工序(Op): pass\n', encoding='utf-8')
+    with pytest.raises(ops.OpError):
+        ops.code_file('工程:../../outside', P.dir)
+    os.makedirs(P.path('工序'), exist_ok=True)
+    os.symlink(str(outside_py), P.path('工序/软链.py'))
+    with pytest.raises(ops.OpError):
+        ops.code_file('工程:软链', P.dir)
+
+    # 4. frame_png(layer='qc' / 'evidence') 与 review.get 路径穿越
+    secret_png = tmp_path / 'secret.png'
+    cv2.imwrite(str(secret_png), np.zeros((16, 16, 3), np.uint8))
+    os.makedirs(P.path('审片/20261213_01'), exist_ok=True)
+    ok_png = P.path('审片/20261213_01/接触表.png')
+    cv2.imwrite(ok_png, np.zeros((16, 16, 3), np.uint8))
+
+    assert frames.frame_png(P, 'qc', 0, name='20261213_01/接触表').startswith(b'\x89PNG')
+    with pytest.raises(ValueError):
+        frames.frame_png(P, 'qc', 0, name=str(secret_png))
+    with pytest.raises(ValueError):
+        frames.frame_png(P, 'qc', 0, name='../../secret')
+    with pytest.raises(ValueError):
+        frames.frame_png(P, 'evidence', 0, op=1, name='../../secret')
+    with pytest.raises(ValueError):
+        review.get(P.dir, '../../第15镜')
+
+
+def test_keying_lua_and_param_sanitization(proj, monkeypatch):
+    P, _ = proj
+    s = keying._lua_str('/tmp/a"b\nc\\d\x00.mp4')
+    assert '\n' not in s and '\x00' not in s and s == r'"/tmp/a\"b\nc\\d.mp4"'
+
+    monkeypatch.setattr(keying, 'status', lambda: {'可用': True, 'Fusion': '/mock', 'fuscript': '/mock/fuscript', '问题': None})
+    with pytest.raises(ValueError):
+        keying.job_args(P, '正常抠像', {'高阈': '0.5; os.execute("id")'}, 'j1')
+    with pytest.raises(ValueError):
+        keying.job_args(P, '正常抠像', {'预模糊': '1; os.execute("id")'}, 'j1')
+    with pytest.raises(ValueError):
+        keying.job_args(P, '正常抠像', {'幕色': ['0;os.execute("id")', 1, 0]}, 'j1')
+    with pytest.raises(ProjectError):
+        keying.job_args(P, '../逃逸', {}, 'j1')
+
+
+def test_ffmpeg_color_metadata_filter_injection(monkeypatch):
+    compose.color_of.cache_clear()
+    fake = json.dumps({'streams': [{
+        'color_space': 'smpte170m',
+        'color_primaries': 'bt709,movie=/etc/passwd',
+        'color_transfer': 'bt709;nullsink',
+    }]})
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: type('R', (), {'stdout': fake})())
+    c = compose.color_of('/fake/video.mp4')
+    assert c['setparams'] == 'color_primaries=bt709:color_trc=bt709:colorspace=smpte170m'
+    compose.color_of.cache_clear()
+
+
+def test_client_auto_reloads_rotated_token(monkeypatch):
+    import httpx
+    from xiufu import __version__, client
+    state = {'port': 47821, 'token': 'tok_old'}
+    monkeypatch.setattr(client, '_state', lambda: dict(state))
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': __version__, 'jobs_running': []} if st.get('token') == state['token'] else None)
+
+    def handler(request: httpx.Request):
+        if request.headers.get('X-Xiufu-Token') != state['token']:
+            return httpx.Response(403, text='forbidden')
+        return httpx.Response(200, json={'ok': True, 'tok': state['token']})
+
+    orig_http_client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: orig_http_client(transport=httpx.MockTransport(handler), **kw))
+    cl = client.Client('Claude', autostart=False)
+    assert cl.get('/health')['tok'] == 'tok_old'
+    state['token'] = 'tok_new'
+    assert cl.get('/health')['tok'] == 'tok_new'
+
+
+def test_experimental_op_hash_trust_and_invalidation(proj, monkeypatch):
+    P, tmp_path = proj
+    monkeypatch.setenv('XIUFU_TRUST_FILE', str(tmp_path / 'trusted_ops.json'))
+    canary = tmp_path / 'OP_ADD_EXEC'
+    os.makedirs(P.path('工序'), exist_ok=True)
+    op_file = P.path('工序/测试工序.py')
+    with open(op_file, 'w', encoding='utf-8') as f:
+        f.write(
+            f'open({str(canary)!r}, "w").write("ran")\n'
+            'from xiufu.ops import Op\n'
+            'class 工序(Op):\n'
+            '    阶段 = "合成后"\n'
+            '    说明 = "需确认哈希"\n'
+            '    参数说明 = {"增益": (1.0, "倍数")}\n'
+        )
+    # op_add 走静态 AST，不执行顶层代码，且未信任前阻止渲染
+    r = P.apply('op_add', {'kind': '工程:测试工序', 'params': {'增益': 1.2}})
+    assert not canary.exists()
+    assert r['已信任'] is False and len(r['sha256']) == 64
+    assert any('未确认信任' in s for s in P.problems())
+    with pytest.raises(ProjectError, match='未确认信任'):
+        P.compose_cfg()
+    with pytest.raises(ops.OpError, match='尚未确认信任'):
+        ops.load_kind('工程:测试工序', P.dir)
+
+    # 错误的 sha256 拒绝信任；确认正确 sha256 后允许加载；文件改动 1 字节立即重新失效
+    with pytest.raises(ops.OpError, match='不匹配'):
+        ops.trust_file(op_file, '0' * 64)
+    ops.trust_file(op_file, r['sha256'])
+    assert P.untrusted_ops() == []
+    with open(op_file, 'a', encoding='utf-8') as f:
+        f.write('\n# 改动一行\n')
+    assert len(P.untrusted_ops()) == 1
+    with pytest.raises(ops.OpError, match='尚未确认信任'):
+        ops.load_kind('工程:测试工序', P.dir)
+
+
+def test_settings_import_static_ast_and_pack_guard(proj):
+    from xiufu.settings_import import load_settings_dict
+    P, tmp_path = proj
+
+    # 1. 纯字面量 + 常量算术可被安全静态解析；含 import / 函数调用默认拒绝执行
+    ok_py = tmp_path / '合法设置单.py'
+    ok_py.write_text('W = 1920\n设置 = {"原片": "/a/b.mp4", "工作区": (0, 0, W // 2, 1080 - 80), "补丁": []}\n', encoding='utf-8')
+    d = load_settings_dict(str(ok_py))
+    assert d['工作区'] == (0, 0, 960, 1000)
+
+    evil_py = tmp_path / '恶意设置单.py'
+    canary = tmp_path / 'SETTINGS_PWNED'
+    evil_py.write_text(f'import os\nopen({str(canary)!r}, "w").write("x")\n设置 = {{}}\n', encoding='utf-8')
+    with pytest.raises(ProjectError, match='allow_exec'):
+        load_settings_dict(str(evil_py))
+    assert not canary.exists()
+
+    # 2. 打包交接拒绝非媒体文件、隐藏文件与符号链接
+    secret_txt = tmp_path / 'secret.txt'
+    secret_txt.write_text('secret', encoding='utf-8')
+    P.data['音频'] = str(secret_txt)
+    with pytest.raises(ProjectError, match='不是支持的媒体格式'):
+        P.pack_plan()
+
+    dot_mp4 = tmp_path / '.hidden.mp4'
+    dot_mp4.write_bytes(b'00')
+    P.data['音频'] = str(dot_mp4)
+    with pytest.raises(ProjectError, match='隐藏文件'):
+        P.pack_plan()
+
+    sym_mp4 = tmp_path / 'link.mp4'
+    os.symlink(P.data['原片']['文件'], str(sym_mp4))
+    P.data['音频'] = str(sym_mp4)
+    with pytest.raises(ProjectError, match='符号链接'):
+        P.pack_plan()
+
+

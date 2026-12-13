@@ -1,0 +1,13 @@
+.DS_Store
+.venv/
+__pycache__/
+.pytest_cache/
+app/.build/
+视频修复工具.app/
+分发/
+原型/
+.env
+.env.*
+!.env.example
+*.pem
+*.key

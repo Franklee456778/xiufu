@@ -1,0 +1,32 @@
+[project]
+name = "xiufu"
+version = "0.6.0"
+description = "视频修复工具：打补丁引擎（导出、对齐、合成、调色、出片），带命令行和 MCP 接口"
+requires-python = ">=3.14"
+# numpy / opencv 版本钉死：第16、18镜逐字节复现的基准是用这两个版本算的，升级前先跑 tests/regression/核对.sh
+dependencies = [
+    "numpy==2.5.3",
+    "opencv-python==5.0.0.93",
+    "scipy==1.18.1",
+    "fastapi>=0.141",
+    "uvicorn>=0.53",
+    "httpx>=0.28",
+    "mcp>=2.3,<3",
+    "websockets>=15",
+]
+
+[project.scripts]
+xiufu = "xiufu.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xiufu"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -11,6 +11,7 @@ BIN="$(swift build -c release --show-bin-path)/XiufuApp"
 APP="${1:-$ROOT/视频修复工具.app}"; BID="${2:-com.peter.xiufu}"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/XiufuApp"
+[ -f "$ROOT/app/AppIcon.icns" ] && cp "$ROOT/app/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 VER=$(grep '__version__' "$ROOT/src/xiufu/__init__.py" | cut -d'"' -f2)
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -20,6 +21,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>视频修复工具</string>
   <key>CFBundleIdentifier</key><string>$BID</string>
   <key>CFBundleExecutable</key><string>XiufuApp</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VER</string>
   <key>CFBundleVersion</key><string>$VER</string>

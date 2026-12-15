@@ -13,6 +13,7 @@ import os, subprocess
 import numpy as np
 from scipy import ndimage as nd
 
+from . import plat
 from .compose import color_of, conv, probe
 
 ALGOS = ('area', 'lanczos', 'bicubic', 'spline')
@@ -134,6 +135,6 @@ def infer_region(a, progress=None, say=print):
     f = os.path.join(a['out'], f'替换区_{a["job"]}.npy')
     np.save(f, (reg * 255).astype(np.uint8)[None, None])
     import cv2
-    cv2.imwrite(os.path.join(a['out'], f'替换区_{a["job"]}.png'), (reg * 255).astype(np.uint8))
+    plat.imwrite(os.path.join(a['out'], f'替换区_{a["job"]}.png'), (reg * 255).astype(np.uint8))
     say(f'替换区反推：{len(picks)} 帧投票，{int(reg.sum())} 像素')
     return {'文件': f, '像素': int(reg.sum()), '帧数': 1}

@@ -24,6 +24,7 @@ import hashlib, json, math, os, subprocess, time
 import numpy as np, cv2
 from scipy.ndimage import gaussian_filter1d
 
+from . import plat
 from . import depth, face, platforms
 from .compose import color_of, conv
 
@@ -592,7 +593,7 @@ def run(a, progress=None, say=print):
     th = int(round(TILE_W * H / float(W)))
     tiles = [cv2.resize(grid[k], (TILE_W, th)) for k in sorted(grid)]
     while len(tiles) < GRID_N: tiles.append(np.zeros_like(tiles[0]))
-    cv2.imwrite(gpath, np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:6])]), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    plat.imwrite(gpath, np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:6])]), [cv2.IMWRITE_JPEG_QUALITY, 92])
     rep = {'路线': route, '范围': [A, B], '帧数': n, '模糊σ': der['模糊σ'], '羽化σ': der['羽化σ'], '档位说明': der['档位说明'],
            '平台': platforms.name_of(s['平台']),
            '段': [{'段': k + 1, '起帧': sa, '止帧': sb - 1, '平台时长': platforms.platform_seconds(sb - sa, fps, s['平台'])}

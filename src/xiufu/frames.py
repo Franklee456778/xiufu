@@ -6,6 +6,7 @@ import functools, glob, json, os, subprocess
 from fractions import Fraction
 import numpy as np, cv2
 
+from . import plat
 from .compose import conv, frames, frame_rate, probe
 from .media import video_start
 
@@ -55,7 +56,7 @@ def latest_samples(proj_dir, n, which='out'):
 
 
 def _sample(d, n, which, roi):
-    a = cv2.imread(os.path.join(d, f'f{n:03d}_{which}.png'), cv2.IMREAD_UNCHANGED)
+    a = plat.imread(os.path.join(d, f'f{n:03d}_{which}.png'), cv2.IMREAD_UNCHANGED)
     a = (a[..., ::-1] if a.ndim == 3 else a[..., None].repeat(3, -1)).astype(np.float32) / (65535 if a.dtype == np.uint16 else 255)
     meta = json.load(open(os.path.join(d, 'meta.json'), encoding='utf-8'))
     ox, oy = (meta['work'][0], meta['work'][1]) if meta['overlay'] else (0, 0)
@@ -215,7 +216,7 @@ def frame_png(proj, layer, n, roi=None, max_side=1600, patch=0, seg=0, op=0, nam
         f = os.path.realpath(os.path.join(qc_root, rel)) if name and not os.path.isabs(name) and '\0' not in name else ''
         if not f or not f.startswith(qc_root + os.sep) or not os.path.isfile(f):
             raise ValueError(f'没有这张审片图：{name}（name = 审片目录/图名，见 qc_run 结果里的「审片」和「图」）')
-        raw = cv2.imread(f, cv2.IMREAD_COLOR)
+        raw = plat.imread(f, cv2.IMREAD_COLOR)
         if raw is None:
             raise ValueError(f'审片图无法读取：{name}')
         im = raw[..., ::-1].astype(np.float32) / 255

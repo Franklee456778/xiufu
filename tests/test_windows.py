@@ -166,3 +166,32 @@ def test_windows_gpu_env_shared(monkeypatch, tmp_path):
     st = gpuenv.status()
     assert not st['可用'] and 'gpu-env setup' in st['问题']
     assert 'gpu-env setup' in sam.status()['问题']
+
+
+def test_imread_imwrite_chinese_path(tmp_path, monkeypatch):
+    """Windows 上 OpenCV 不认中文路径，plat.imread / imwrite 改走 imdecode / imencode：存出来的文件和读回来的像素要和 Mac 直接调 cv2 一模一样。"""
+    import cv2
+    import numpy as np
+    from xiufu import plat
+    d = tmp_path / '修复工程' / '证据'
+    d.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    cases = [('f001_步1.png', rng.integers(0, 65535, (20, 30, 3), dtype=np.uint16), None, cv2.IMREAD_UNCHANGED),
+             ('九宫格_3.jpg', rng.integers(0, 255, (20, 30, 3), dtype=np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 88], None),
+             ('提示_遮罩.png', rng.integers(0, 255, (20, 30), dtype=np.uint8), None, cv2.IMREAD_GRAYSCALE)]
+    for name, im, params, flags in cases:
+        ext = os.path.splitext(name)[1]
+        ref = cv2.imencode(ext, im, params or [])[1].tobytes()                 # 和路径无关的标准答案
+        ref_px = cv2.imdecode(np.frombuffer(ref, np.uint8), cv2.IMREAD_COLOR if flags is None else flags)
+        win = str(d / f'win_{name}')
+        monkeypatch.setattr(plat, 'IS_WIN', True)
+        assert plat.imwrite(win, im, params) and open(win, 'rb').read() == ref
+        assert np.array_equal(plat.imread(win, flags), ref_px)
+        if not WIN:                                                            # Mac：照旧直接调 cv2，结果一样
+            mac = str(d / f'mac_{name}')
+            monkeypatch.setattr(plat, 'IS_WIN', False)
+            assert plat.imwrite(mac, im, params) and open(mac, 'rb').read() == ref
+            got = plat.imread(mac, flags)
+            assert got.dtype == ref_px.dtype and np.array_equal(got, ref_px)
+    monkeypatch.setattr(plat, 'IS_WIN', True)
+    assert plat.imread(str(d / '没有这个.png')) is None

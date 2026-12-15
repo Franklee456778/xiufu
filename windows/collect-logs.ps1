@@ -6,7 +6,7 @@ $env:PYTHONUTF8 = '1'
 $Root = Join-Path $env:LOCALAPPDATA '视频修复工具'
 $entry = Join-Path $Root 'bin\xiufu.exe'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$tmp = Join-Path $env:TEMP "xiufu-logs-$stamp"
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "xiufu-logs-$stamp"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
 function Save([string]$name, [scriptblock]$cmd) {
@@ -31,7 +31,9 @@ if (Test-Path $entry) {
     Save '连接.txt' { & $entry connect --show }
     Save 'ffmpeg.txt' { & (Join-Path $Root 'bin\ffmpeg.exe') -hide_banner -version }
 }
-$out = Join-Path ([Environment]::GetFolderPath('Desktop')) "视频修复工具日志_$stamp.zip"
+$desk = [Environment]::GetFolderPath('Desktop')
+if (-not $desk -or -not (Test-Path $desk)) { $desk = $Root }     # 取不到桌面就放安装文件夹里
+$out = Join-Path $desk "视频修复工具日志_$stamp.zip"
 Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $out -Force
 Remove-Item -Recurse -Force $tmp
-Write-Host "已存到桌面：$out" -ForegroundColor Green
+Write-Host "日志包存好了：$out" -ForegroundColor Green

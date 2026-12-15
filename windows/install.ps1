@@ -168,7 +168,7 @@ $enc = Cap $ff @('-hide_banner', '-encoders')
 if ($enc -notmatch 'libx265') { Fail 'ffmpeg 里没有 libx265（出片要 H.265 10 位）' }
 $line = ((Cap $ff @('-hide_banner', '-version')) -split "`n")[0]
 Ok $line
-if ($enc -match 'hevc_nvenc') { Ok '有 NVIDIA 硬件编码（出「预览」档时用）' }
+if ($hasNv -and $enc -match 'hevc_nvenc') { Ok '能用 NVIDIA 硬件编码（出「预览」档时用）' }
 
 # ---- 6. 引擎的 Python 环境 ----
 Say '装引擎（Python 3.14 + 依赖，版本照 uv.lock 钉死）'

@@ -18,6 +18,7 @@ import hashlib, json
 
 import numpy as np, cv2
 
+from . import plat
 from . import maskpaint
 
 DEFAULT = {'外扩': 4, '补洞': True, '羽化': 0.7}
@@ -228,7 +229,7 @@ def job_args(P, block, jid):
                     ys, xs = np.nonzero(cv2.erode(m, np.ones((5, 5), np.uint8)) if (m > 0).sum() > 80 else m)
                     if len(ys):
                         anchors_pos.append([int(k), [float(np.median(xs)), float(np.median(ys))]])
-                f = os.path.join(out, f'f{k:05d}.png'); cv2.imwrite(f, m)
+                f = os.path.join(out, f'f{k:05d}.png'); plat.imwrite(f, m)
                 prompts.append({'对象': 0, '帧': k, '遮罩文件': f})
                 continue
         if not pos:
@@ -266,7 +267,7 @@ def _apply_anchor_tether(M, fdir, anchors_pos, anchors_neg, prompt_frames, say=p
     gw, gh = max(16, int(round(W * s))), max(16, int(round(H * s)))
     grays = []
     for p in jpgs:
-        im = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+        im = plat.imread(p, cv2.IMREAD_GRAYSCALE)
         if im is None: return 0
         grays.append(cv2.resize(im, (gw, gh), interpolation=cv2.INTER_AREA) if s < 1.0 else im)
 
@@ -367,7 +368,7 @@ def run(a, progress=None, say=print):
     mask_prompt_frames = []
     for p in a['提示']:
         if p.get('mask'):
-            m = cv2.imread(p['mask'], cv2.IMREAD_GRAYSCALE)
+            m = plat.imread(p['mask'], cv2.IMREAD_GRAYSCALE)
             if m is not None:
                 M[p['frame'], p['obj']] = np.where(m > 0, 255, 0)
                 mask_prompt_frames.append(int(p['frame']))

@@ -16,6 +16,7 @@ import math, os, time
 
 import numpy as np, cv2
 
+from . import plat
 from .compose import color_of, frames, luma, probe
 
 TEXW = 2.0          # 接缝风险里原片纹理的权重（按 1080；同样的内容到 4K 每像素纹理只有约 1/4，乘分辨率倍数的平方：第16镜 1080 用 2、第18镜 4K 用 8 实测最好）
@@ -465,11 +466,11 @@ def run(a, progress=None, say=print):
     cs, _ = cv2.findContours(reg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(im, cs, -1, (255, 0, 255), max(1, int(2 * res)))
     ev = os.path.join(a['out'], f'补丁{a["补丁"]}_替换区.jpg')
-    cv2.imwrite(ev, im, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    plat.imwrite(ev, im, [cv2.IMWRITE_JPEG_QUALITY, 90])
     # 穿帮风险图（界面叠在画面上，人工改替换区时看接缝该往哪儿走）：全段 95% 分位差和逐帧成块大差值取大，12 色阶以上 = 最红；别人加重
     risk = np.maximum(P, an['trans']); risk[foreign] = np.maximum(risk[foreign], 12)
     rf = os.path.join(a['out'], f'补丁{a["补丁"]}_风险.png')
-    cv2.imwrite(rf, (np.clip(risk / 12, 0, 1) * 255 + 0.5).astype(np.uint8))
+    plat.imwrite(rf, (np.clip(risk / 12, 0, 1) * 255 + 0.5).astype(np.uint8))
     rep = {'补丁': a['补丁'], '核心区来自': how, '抽样': an['samples'], '替换区': params['替换区'], '台阶': len(rects),
            '调色': params['调色']['方式'], '亮度系数': round(an['gain'], 3),
            **({'调色说明': color_note} if color_note else {}),

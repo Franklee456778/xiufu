@@ -36,10 +36,15 @@ if ($userPath -and (($userPath -split ';') -contains $Bin)) {
     [Environment]::SetEnvironmentVariable('Path', ((($userPath -split ';') | Where-Object { $_ -and $_ -ne $Bin }) -join ';'), 'User')
     Write-Host '已从 PATH 去掉'
 }
-try {
-    Remove-Item -Recurse -Force $Root
-    Write-Host '卸载好了' -ForegroundColor Green
-} catch {
-    Write-Host "有文件删不掉（可能还有程序在用）：重启电脑后再运行一次「卸载.bat」。$($_.Exception.Message)" -ForegroundColor Red
+$why = ''
+try { Remove-Item -Recurse -Force $Root } catch {
+    $why = $_.Exception.Message
+    # 5.1 的 Remove-Item 遇到很深的文件夹（显卡环境里的 torch）偶尔删不干净，再用 rd 删一次
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { cmd /c rd /s /q "$Root" 2>&1 | Out-Null } finally { $ErrorActionPreference = $old }
+}
+if (Test-Path $Root) {
+    Write-Host "有文件删不掉（可能还有程序在用）：重启电脑后再运行一次「卸载.bat」。$why" -ForegroundColor Red
     exit 1
 }
+Write-Host '卸载好了' -ForegroundColor Green

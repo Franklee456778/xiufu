@@ -14,13 +14,26 @@ os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
 import numpy as np
 
 
+def _cascade(cv2, name):
+    """读 OpenCV 自带的 Haar 模型。Windows 上 OpenCV 不认中文路径（环境装在 %LOCALAPPDATA%\\视频修复工具 下），
+    按路径读不到时改成 Python 读文字、从内存交给 OpenCV；Mac 按路径读得到，和以前一样。"""
+    p = cv2.data.haarcascades + name
+    c = cv2.CascadeClassifier(p)
+    if c.empty():
+        with open(p, encoding='utf-8') as f:
+            fs = cv2.FileStorage(f.read(), cv2.FILE_STORAGE_READ | cv2.FILE_STORAGE_MEMORY)
+        c = cv2.CascadeClassifier()
+        if not c.read(fs.getFirstTopLevelNode()): raise RuntimeError(f'读不了 Haar 模型：{p}')
+    return c
+
+
 class Haar:
     """照搬 gen_small_depth_02.py 的人头检测（只检测，不插值不平滑）。"""
     def __init__(self, cfg, W, n):
         import cv2
         self.cv2, self.W = cv2, W
-        self.c_prof = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_profileface.xml')
-        self.c_front = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_alt2.xml')
+        self.c_prof = _cascade(cv2, 'haarcascade_profileface.xml')
+        self.c_front = _cascade(cv2, 'haarcascade_frontalface_alt2.xml')
         self.heads = [{'cfg': hc, 'p': list(hc['init_xyw']), 'raw': [None] * n} for hc in cfg['heads']]
 
     def feed(self, i, rgb):

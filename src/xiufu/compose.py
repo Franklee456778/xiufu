@@ -650,12 +650,15 @@ def compress(cfg, src, out):
     c = cfg['出片']['压缩']; tc = timecode(src)
     v = ['-c:v', 'libx265', '-preset', 'slow', '-b:v', c['码率'], '-maxrate', c['最大'], '-bufsize', c['缓冲'],
          '-pix_fmt', 'yuv420p10le', '-tag:v', 'hvc1']
+    if plat.IS_WIN:       # x265 参数里冒号是分隔符、反斜杠是转义：Windows 的 C:\… 路径会被拆坏，改成在输出文件夹里用相对文件名
+        src, out = os.path.abspath(src), os.path.abspath(out)
     stats = out + '.x265_2pass.log'
-    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', src, '-map', '0:v', *v, '-x265-params', f'log-level=error:pass=1:stats={stats}',
-                    '-an', '-f', 'null', '/dev/null'], check=True)
+    wd, sarg = (os.path.dirname(out), os.path.basename(stats)) if plat.IS_WIN else (None, stats)
+    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', src, '-map', '0:v', *v, '-x265-params', f'log-level=error:pass=1:stats={sarg}',
+                    '-an', '-f', 'null', '/dev/null'], check=True, cwd=wd)
     subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', src, '-map', '0:v', '-map', '0:a?', *v,
-                    '-x265-params', f'log-level=error:pass=2:stats={stats}', '-c:a', 'copy', *color_of(cfg['原片'])['标签'], '-color_range', 'tv']
-                   + (['-timecode', tc] if tc else []) + [out], check=True)
+                    '-x265-params', f'log-level=error:pass=2:stats={sarg}', '-c:a', 'copy', *color_of(cfg['原片'])['标签'], '-color_range', 'tv']
+                   + (['-timecode', tc] if tc else []) + [out], check=True, cwd=wd)
     for f in os.listdir(os.path.dirname(os.path.abspath(out))):
         if f.startswith(os.path.basename(stats)): os.remove(os.path.join(os.path.dirname(os.path.abspath(out)), f))
 
@@ -814,14 +817,14 @@ class 任务:
             if enc:
                 enc.stdin.write((np.clip(fr, 0, 1) * 65535 + 0.5).astype(np.uint16).tobytes())
             elif n in want:
-                cv2.imwrite(f'{out}/f{n:03d}_out.png', (np.clip(fr, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
-                cv2.imwrite(f'{out}/f{n:03d}_orig.png', (src[..., ::-1] * 65535).astype(np.uint16))
+                plat.imwrite(f'{out}/f{n:03d}_out.png', (np.clip(fr, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
+                plat.imwrite(f'{out}/f{n:03d}_orig.png', (src[..., ::-1] * 65535).astype(np.uint16))
                 if self.trace:              # 带步骤：每道工序之后的画面（工作区）、证据图（8 位）
                     for no, im in self.trace['步']:
-                        cv2.imwrite(f'{out}/f{n:03d}_步{no}.png', (np.clip(im, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
+                        plat.imwrite(f'{out}/f{n:03d}_步{no}.png', (np.clip(im, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
                     for no, k, im in self.trace['证据']:
                         im = np.clip(im, 0, 1); im = im[..., ::-1] if im.ndim == 3 else im
-                        cv2.imwrite(f'{out}/f{n:03d}_证据{no}_{k}.png', (im * 255 + 0.5).astype(np.uint8))
+                        plat.imwrite(f'{out}/f{n:03d}_证据{no}_{k}.png', (im * 255 + 0.5).astype(np.uint8))
                 pngs.append(n)
             if progress: progress(n + 1, last + 1)
         if enc:
@@ -871,14 +874,14 @@ class 任务:
             if enc:
                 enc.stdin.write(buf.tobytes())
             else:
-                cv2.imwrite(f'{out}/f{n:03d}_out.png', (np.clip(yuv_to_rgb(buf, fw, fh, self.ws, self.orig), 0, 1)[..., ::-1] * 65535).astype(np.uint16))
-                cv2.imwrite(f'{out}/f{n:03d}_orig.png', (yuv_to_rgb(src, fw, fh, self.ws, self.orig)[..., ::-1] * 65535).astype(np.uint16))
+                plat.imwrite(f'{out}/f{n:03d}_out.png', (np.clip(yuv_to_rgb(buf, fw, fh, self.ws, self.orig), 0, 1)[..., ::-1] * 65535).astype(np.uint16))
+                plat.imwrite(f'{out}/f{n:03d}_orig.png', (yuv_to_rgb(src, fw, fh, self.ws, self.orig)[..., ::-1] * 65535).astype(np.uint16))
                 if self.trace:
                     for no, im in self.trace['步']:
-                        cv2.imwrite(f'{out}/f{n:03d}_步{no}.png', (np.clip(im, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
+                        plat.imwrite(f'{out}/f{n:03d}_步{no}.png', (np.clip(im, 0, 1)[..., ::-1] * 65535).astype(np.uint16))
                     for no, k, im in self.trace['证据']:
                         im = np.clip(im, 0, 1); im = im[..., ::-1] if im.ndim == 3 else im
-                        cv2.imwrite(f'{out}/f{n:03d}_证据{no}_{k}.png', (im * 255 + 0.5).astype(np.uint8))
+                        plat.imwrite(f'{out}/f{n:03d}_证据{no}_{k}.png', (im * 255 + 0.5).astype(np.uint8))
                 pngs.append(n)
             if progress: progress(n + 1, last + 1)
         if enc:

@@ -8,6 +8,7 @@
   注意 Windows 上 os.kill(pid, 0) 不是「问问还活着没」，是直接把进程结束掉，所以 Windows 一律不用 os.kill
 - 后台进程：Mac 照旧 start_new_session；Windows 新进程组 + 不弹黑窗口（引擎再开的 ffmpeg 也跟着不弹）
 - 编码器：Mac 的苹果硬件编码器 Windows 没有，见 preview_venc() / proxy 里的说明
+- 图片读写：Windows 上 OpenCV 不认中文路径，一律走 imread() / imwrite()
 Mac 上这里返回的东西和以前写死在各处的逐字相同，不改变 Mac 的行为和输出。
 """
 import os, subprocess, sys, tempfile, time
@@ -35,6 +36,31 @@ def cache_dir():
 
 def tmp_dir():
     return tempfile.gettempdir() if IS_WIN else '/tmp'
+
+
+# ---------- 图片读写 ----------
+# OpenCV 在 Windows 上按本机代码页解释路径，路径里有中文（%LOCALAPPDATA%\视频修复工具、「修复工程」、证据图名）就读不到、
+# 也写不出（imwrite 只返回 False 不报错）。Windows 改成 Python 读写字节 + cv2.imdecode / imencode；Mac 原样调 cv2。
+def imread(path, flags=None):
+    import cv2
+    if not IS_WIN:
+        return cv2.imread(path) if flags is None else cv2.imread(path, flags)
+    import numpy as np
+    try:
+        data = np.fromfile(path, np.uint8)
+    except OSError:
+        return None
+    if data.size == 0: return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR if flags is None else flags)
+
+
+def imwrite(path, img, params=None):
+    import cv2
+    if not IS_WIN:
+        return cv2.imwrite(path, img) if params is None else cv2.imwrite(path, img, params)
+    ok, buf = cv2.imencode(os.path.splitext(path)[1], img, [] if params is None else params)
+    if ok: buf.tofile(path)
+    return bool(ok)
 
 
 def venv_python(venv):

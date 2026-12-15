@@ -136,15 +136,21 @@ def eyes_of(lm, rgb, b):
     return _open(pts[LEFT_EYE]), _open(pts[RIGHT_EYE])
 
 
+def _model(mdir, name):
+    # 模型文件由 Python 读成字节再交给 MediaPipe：它按路径读文件时 Windows 上不认中文路径（装在 %LOCALAPPDATA%\视频修复工具 下）
+    with open(os.path.join(mdir, name), 'rb') as f:
+        return f.read()
+
+
 def main():
     mode, mdir, W, H = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
     det = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
-        base_options=BaseOptions(model_asset_path=os.path.join(mdir, 'blaze_face_full_range.tflite')),
+        base_options=BaseOptions(model_asset_buffer=_model(mdir, 'blaze_face_full_range.tflite')),
         min_detection_confidence=MIN_CONF, min_suppression_threshold=0.3))
     lm = None
     if mode == 'eyes':
         lm = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=os.path.join(mdir, 'face_landmarker.task')),
+            base_options=BaseOptions(model_asset_buffer=_model(mdir, 'face_landmarker.task')),
             num_faces=1))
     size = W * H * 4
     inp, out = sys.stdin.buffer, sys.stdout

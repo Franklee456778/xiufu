@@ -70,7 +70,7 @@ def job_args(P, name, params, jid):
              'pos': [[px - x, py - y] for px, py in p.get('点', [])], 'neg': [[px - x, py - y] for px, py in p.get('排除', [])]}
         if p.get('框'): q['box'] = [p['框'][0] - x, p['框'][1] - y, p['框'][2] - x, p['框'][3] - y]
         if p.get('遮罩文件'):
-            m = cv2.imread(p['遮罩文件'], cv2.IMREAD_GRAYSCALE)
+            m = plat.imread(p['遮罩文件'], cv2.IMREAD_GRAYSCALE)
             if m is None or m.shape != (h, w): raise ProjectError(f'第 {f} 帧的提示遮罩要是裁切大小 {w}×{h} 的 png：{p["遮罩文件"]}')
             q['mask'] = p['遮罩文件']
         if not q['pos'] and not q.get('box') and not q.get('mask'): raise ProjectError(f'第 {f} 帧对象 {objs[o]} 的提示要有「点」「框」或「遮罩文件」')
@@ -113,7 +113,7 @@ def _extract(a, fdir, progress, say):
     k = 0
     for k, im in enumerate(src):
         if k >= N: break
-        cv2.imwrite(os.path.join(fdir, f'{k:05d}.jpg'), (np.clip(im, 0, 1)[..., ::-1] * 255 + 0.5).astype(np.uint8),
+        plat.imwrite(os.path.join(fdir, f'{k:05d}.jpg'), (np.clip(im, 0, 1)[..., ::-1] * 255 + 0.5).astype(np.uint8),
                     [cv2.IMWRITE_JPEG_QUALITY, 95])
         if progress and k % 24 == 0: progress(k, N * 4)
     return k + 1
@@ -124,7 +124,7 @@ def _evidence(fdir, M, objs, path, n_show=6):
     pick = sorted({int(round(i * (N - 1) / (n_show - 1))) for i in range(n_show)})
     tiles = []
     for n in pick:
-        im = cv2.imread(os.path.join(fdir, f'{n:05d}.jpg'))
+        im = plat.imread(os.path.join(fdir, f'{n:05d}.jpg'))
         for j in range(M.shape[1]):
             m = (M[n, j] > 127)
             c = COLORS[j % len(COLORS)][::-1]
@@ -135,7 +135,7 @@ def _evidence(fdir, M, objs, path, n_show=6):
         s = 480 / max(im.shape[:2]); tiles.append(cv2.resize(im, None, fx=s, fy=s, interpolation=cv2.INTER_AREA))
     hmax = max(t.shape[0] for t in tiles)
     row = np.concatenate([np.pad(t, ((0, hmax - t.shape[0]), (0, 4), (0, 0))) for t in tiles], 1)
-    cv2.imwrite(path, row, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    plat.imwrite(path, row, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
 
 def _report(M, objs):

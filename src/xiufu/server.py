@@ -11,7 +11,7 @@ import argparse, asyncio, collections, datetime, glob, hmac, json, os, re, secre
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 
-from . import API, CODE_HASH, __version__, auto, depth, export, face, handmask, keying, naming, ops, platforms, proxy, reference, review, sam, solve, track, upscale
+from . import API, CODE_HASH, __version__, auto, depth, export, face, handmask, keying, naming, ops, plat, platforms, proxy, reference, review, sam, solve, track, upscale
 from .client import STATE_DIR, STATE_FILE
 from .frames import block_alpha_png, cfg_hash, frame_png, luma_blocks
 from .project import ConflictError, LockedError, Project, ProjectError
@@ -771,7 +771,7 @@ def region_track_args(P, patch, item, jid):
     m = hm.draw(np.zeros((crop[3], crop[2]), np.uint8), [{**st, '擦': False} for st in it['笔画']], crop)
     if not m.any(): raise ProjectError('这一项的笔画都画在工作区外面了')
     out = os.path.join(P.dir, '缓存', '素材', f'替换区{p["编号"]}_{item}'); os.makedirs(out, exist_ok=True)
-    f = os.path.join(out, f'提示_{jid}.png'); cv2.imwrite(f, m)
+    f = os.path.join(out, f'提示_{jid}.png'); plat.imwrite(f, m)
     a = sam.job_args(P, f'替换区{p["编号"]}_{item}', {'画面': '原片', '裁切': crop, '对象': ['遮罩'], '提示': [{'对象': 0, '帧': it['帧'], '遮罩文件': f}],
                                                   '第二遍': None, '双向': True, '模型': it.get('模型') or '中'}, jid)
     a.update({'补丁': patch, '跟踪项': item, '笔数': len(it['笔画'])})

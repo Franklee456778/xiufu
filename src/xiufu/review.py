@@ -15,6 +15,7 @@ import json, os, time
 import numpy as np, cv2
 from scipy import ndimage as nd
 
+from . import plat
 from .compose import frames, probe
 
 TH = dict(跳k=2.0, 跳差=0.2, 跳差比=0.4, 跳源=1.3, 格倍=1.5, 格倍漂=2.5,
@@ -473,7 +474,7 @@ def contact_sheet(path, geo, curves, labels, ev, vpath, opath, N, reg='替换区
             row[22:, xx:xx + t.shape[1]] = t; cv2.putText(row, lab, (xx + 3, 15), 0, 0.45, (0, 0, 0), 1); xx += t.shape[1] + 6
         cv2.putText(row, f"{KIND.get(e['种类'], '?')} {e['帧']}", (min(xx + 6, W - 200), 40), 0, 0.55, (0, 0, 200), 1)
         rows.append(row)
-    cv2.imwrite(path, np.vstack(rows))
+    plat.imwrite(path, np.vstack(rows))
 
 
 def seam_heat(path, geo, V, B):
@@ -483,7 +484,7 @@ def seam_heat(path, geo, V, B):
     img = cv2.resize(img, (1600, 22 * e.shape[0]), interpolation=cv2.INTER_NEAREST)
     for s in range(e.shape[0]):
         cv2.putText(img, f'seg{s}' + (' skip' if geo.excluded(geo.seg_box[s]) else ''), (3, 22 * s + 15), 0, 0.45, (255, 255, 255), 1)
-    cv2.imwrite(path, img); return True
+    plat.imwrite(path, img); return True
 
 
 def nine_grid(out, geo, opath, vpath, old, pts, label):
@@ -510,13 +511,13 @@ def nine_grid(out, geo, opath, vpath, old, pts, label):
                 r['可疑'] = bool((not r['没动']) and (abs(r['清晰度比'] - 1) > 0.15 or max(map(abs, r['色偏'])) > 1.5 or r['色块残留'] > 50
                                                     or (r.get('对旧版平均差') or 0) > 3))
                 tab.append(r)
-                cv2.imwrite(os.path.join(out, '九宫格', f'{n}_{i}{j}.png'), ov[sl])
+                plat.imwrite(os.path.join(out, '九宫格', f'{n}_{i}{j}.png'), ov[sl])
                 y0, x0 = FH * i // 3, FW * j // 3; th_ = max(1, int(geo.res))
                 cv2.rectangle(ov, (x0, y0), (FW * (j + 1) // 3 - 1, FH * (i + 1) // 3 - 1), (0, 0, 255) if r['可疑'] else (255, 255, 255), 3 * th_ if r['可疑'] else th_)
                 txt = f'{i}{j} same' if r['没动'] else f"{i}{j} d{r['平均差']} s{r['清晰度比']} c{r['色偏'][0]:+.1f},{r['色偏'][1]:+.1f},{r['色偏'][2]:+.1f}"
                 for col, w in (((0, 0, 0), 4), ((255, 255, 255), 1)):
                     cv2.putText(ov, txt, (x0 + 8 * th_, y0 + 26 * th_), 0, 0.7 * th_, col, w * th_)
-        cv2.imwrite(os.path.join(out, f'九宫格_{n}.png'), cv2.resize(ov, (1600, int(FH * 1600 / FW)), interpolation=cv2.INTER_AREA))
+        plat.imwrite(os.path.join(out, f'九宫格_{n}.png'), cv2.resize(ov, (1600, int(FH * 1600 / FW)), interpolation=cv2.INTER_AREA))
     return tab
 
 

@@ -6,6 +6,7 @@
 import json, os, subprocess, sys
 import numpy as np, cv2
 from scipy.signal import correlate
+from . import plat
 
 
 # ---------- 读素材 ----------
@@ -286,7 +287,7 @@ def measure(a):
         heat = cv2.applyColorMap(np.clip(frac * 255 / max(frac.max(), 1e-3), 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
         ev = cv2.addWeighted(bg, 0.45, heat, 0.55, 0)
         ev[~valid] //= 3
-        cv2.imwrite(f"{a.out}/{os.path.splitext(s['name'])[0]}_改动频率.png", ev)
+        plat.imwrite(f"{a.out}/{os.path.splitext(s['name'])[0]}_改动频率.png", ev)
         s['analysis_size'] = [aw, ah]; s['f'] = f
         s['_PA'] = PA; s['_warp'] = warp; s['_valid'] = valid; s['_changed'] = changed
 

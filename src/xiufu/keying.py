@@ -384,7 +384,7 @@ def _run_builtin(a, progress=None, say=print):
                                        spill=a.get('去溢色', 1.0), core_mask=core)
             pm = fg * al[..., None]
             exr_p = os.path.join(dk, f'dk_{n:04d}.exr')
-            cv2.imwrite(exr_p, np.dstack([pm[..., ::-1], al]).astype(np.float32),
+            plat.imwrite(exr_p, np.dstack([pm[..., ::-1], al]).astype(np.float32),
                         [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_HALF])
             got.append(exr_p)
             if progress and (n % 6 == 0 or n == N - 1): progress(n + 1, N)
@@ -416,7 +416,7 @@ def _solid_pngs(a, d, progress=None):
             x, y, w, h = r['裁切']
             if r['倍数'] != 1: m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
             full[y:y + h, x:x + w] = np.maximum(full[y:y + h, x:x + w], m)
-        cv2.imwrite(os.path.join(d, f'solid_{n:04d}.png'), cv2.erode(full, k))
+        plat.imwrite(os.path.join(d, f'solid_{n:04d}.png'), cv2.erode(full, k))
         if progress and n % 24 == 0: progress(n, N * 3)
 
 
@@ -467,7 +467,7 @@ def run(a, progress=None, say=print):
 def read_exr(path):
     """Fusion 的 EXR（预乘 RGBA float）→ (直通 RGB 0–1, alpha)。"""
     os.environ.setdefault('OPENCV_IO_ENABLE_OPENEXR', '1')
-    a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    a = plat.imread(path, cv2.IMREAD_UNCHANGED)
     if a is None: raise RuntimeError(f'读不了 EXR（OpenCV 要设 OPENCV_IO_ENABLE_OPENEXR=1）：{path}')
     rgb = a[..., 2::-1].astype(np.float32); al = np.clip(a[..., 3], 0, 1).astype(np.float32)
     return np.where(al[..., None] > 1e-4, rgb / np.maximum(al, 1e-4)[..., None], 0).astype(np.float32), al
@@ -501,7 +501,7 @@ def _report(a, files, out, bg=None):
         s = 640 / w
         tiles.append(cv2.resize(comp, None, fx=s, fy=s, interpolation=cv2.INTER_AREA))
     ev = os.path.join(out, f'证据_{os.path.basename(os.path.dirname(files[0]))}.jpg')
-    cv2.imwrite(ev, (np.clip(np.concatenate(tiles, 1), 0, 1)[..., ::-1] * 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 88])
+    plat.imwrite(ev, (np.clip(np.concatenate(tiles, 1), 0, 1)[..., ::-1] * 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 88])
     return ev, rep
 
 
@@ -589,9 +589,9 @@ def run_alpha(T, mode, want=None, out=None, progress=None):
         else:       # 样张：叠在中灰上看（out），原片（orig）；另存透明度
             comp = rgb * al[..., None] + 0.5 * (1 - al[..., None])
             o = next(f for k, f in enumerate(frames(T.orig, W, H, start=n, count=1)))
-            cv2.imwrite(f'{out}/f{n:03d}_out.png', (comp[Y0:Y0 + h, X0:X0 + w, ::-1] * 65535).astype(np.uint16))
-            cv2.imwrite(f'{out}/f{n:03d}_orig.png', (o[Y0:Y0 + h, X0:X0 + w, ::-1] * 65535).astype(np.uint16))
-            cv2.imwrite(f'{out}/f{n:03d}_证据0_透明度.png', (al[Y0:Y0 + h, X0:X0 + w] * 255 + 0.5).astype(np.uint8))
+            plat.imwrite(f'{out}/f{n:03d}_out.png', (comp[Y0:Y0 + h, X0:X0 + w, ::-1] * 65535).astype(np.uint16))
+            plat.imwrite(f'{out}/f{n:03d}_orig.png', (o[Y0:Y0 + h, X0:X0 + w, ::-1] * 65535).astype(np.uint16))
+            plat.imwrite(f'{out}/f{n:03d}_证据0_透明度.png', (al[Y0:Y0 + h, X0:X0 + w] * 255 + 0.5).astype(np.uint8))
             pngs.append(n)
         if progress: progress(n + 1, last + 1)
     if enc:

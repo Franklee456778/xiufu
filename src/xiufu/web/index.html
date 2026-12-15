@@ -1,1 +1,70 @@
-<!doctype html><meta charset="utf-8"><title>视频修复工具</title><p>网页界面做到一半（第 1 期进行中）。</p>
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>视频修复工具</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div id="app">
+  <aside id="left">
+    <div class="sec-title">镜头 <span class="grow"></span>
+      <button data-act="new" title="选原片新建工程（⌘N / Ctrl+N）">＋ 新建</button>
+      <button data-act="open" title="打开工程文件夹（⌘O / Ctrl+O）">打开</button>
+    </div>
+    <div id="recent"></div>
+    <div class="sec-title">正在跑</div>
+    <div id="jobs"></div>
+    <div class="grow"></div>
+    <div id="agent" class="muted small"></div>
+    <div id="engine" class="small"></div>
+    <div class="row small"><button data-act="theme" title="亮色 / 暗色">亮 / 暗</button><button data-act="help" title="快捷键（?）">快捷键</button></div>
+  </aside>
+
+  <main id="center">
+    <div id="toolbar">
+      <div class="seg" id="tools">
+        <button data-tool="V" title="选择、移动（V）">选择</button>
+        <button data-tool="B" title="画导出框（B）">导出框</button>
+        <button data-tool="C" title="画颜色块（C）">颜色块</button>
+      </div>
+      <div class="seg" id="layers"></div>
+      <label class="chk" title="显示替换区（M）"><input type="checkbox" id="showRegion" checked> 替换区</label>
+      <span class="grow"></span>
+      <span id="srcBadge" class="badge"></span>
+      <button data-act="undo" title="撤销（Ctrl+Z）">↶</button>
+      <button data-act="redo" title="重做（Ctrl+Shift+Z）">↷</button>
+      <button data-act="fit" title="适合窗口（Ctrl+0）">适合</button>
+      <button data-act="z100" title="100%（Ctrl+1）">100%</button>
+    </div>
+    <div id="stage" tabindex="0">
+      <video id="video" muted playsinline preload="auto"></video>
+      <img id="layerImg" alt="">
+      <img id="origImg" alt="">
+      <canvas id="overlay"></canvas>
+      <div id="stageMsg"></div>
+    </div>
+    <div id="transport">
+      <button data-act="first" title="首帧（Home）">⏮</button>
+      <button data-act="prev" title="上一帧（←）">◀︎</button>
+      <button data-act="play" id="playBtn" title="播放 / 暂停（空格）">▶︎</button>
+      <button data-act="next" title="下一帧（→）">▶︎|</button>
+      <button data-act="last" title="末帧（End）">⏭</button>
+      <button data-act="mute" id="muteBtn" title="声音">🔇</button>
+      <span id="tc" class="mono"></span>
+      <span class="grow"></span>
+      <span id="zoomInfo" class="muted small mono"></span>
+    </div>
+    <canvas id="timeline"></canvas>
+    <div id="status" class="small"></div>
+  </main>
+
+  <aside id="right"></aside>
+</div>
+<div id="toast"></div>
+<div id="modal" hidden><div class="card" id="modalBody"></div></div>
+</body>
+</html>

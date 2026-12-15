@@ -23,10 +23,28 @@
   xiufu frame 工程 层 帧号 -o 图.png [--roi x,y,w,h]
   xiufu job 任务号 / xiufu wait 任务号
   xiufu engine status|stop|restart
+  xiufu ui [--print]                              打开操作界面（网页版；Windows 用 Edge 独立窗口，--print 只打印一次性地址）
   xiufu serve                                     前台跑引擎服务（调试用）
   xiufu mcp                                       MCP stdio 服务（给 Claude Code / Codex 配置用）
 """
 import argparse, json, os, subprocess, sys
+
+
+def open_ui(url):
+    """Windows：Edge 应用模式（没有地址栏、标签页，像一个软件）；没有 Edge 就用默认浏览器。Mac：有 Chrome 用它的应用模式。"""
+    import shutil, webbrowser
+    from . import plat
+    if plat.IS_WIN:
+        for exe in (shutil.which('msedge'),
+                    os.path.expandvars(r'%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe'),
+                    os.path.expandvars(r'%ProgramFiles%\Microsoft\Edge\Application\msedge.exe')):
+            if exe and os.path.exists(exe):
+                subprocess.Popen([exe, f'--app={url}'], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); return
+    else:
+        chrome = '/Applications/Google Chrome.app'
+        if os.path.exists(chrome):
+            subprocess.Popen(['open', '-na', chrome, '--args', f'--app={url}']); return
+    webbrowser.open(url)
 
 
 def _p(x):
@@ -57,6 +75,11 @@ def main(argv=None):
             print(f'没装好：{e}；检查网络和磁盘空间后再运行一次（下好的不会重下）', file=sys.stderr); sys.exit(1)
         return
     from .client import Client, EngineError, _alive, _state, start_engine, stop_engine
+    if c0 == 'ui':           # 打开网页界面：向引擎要一次性进门码（30 秒内有效），用它打开登录页
+        c = Client()
+        url = f'{c.base}/web/login?code={c.post("/web/ticket", {})["code"]}'
+        if '--print' in argv: print(url); return
+        open_ui(url); return
     if c0 == 'engine':
         redact = lambda d: {k: ('***' if k == 'token' else v) for k, v in d.items()} if isinstance(d, dict) else d
         sub = argv[1] if len(argv) > 1 else 'status'

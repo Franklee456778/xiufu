@@ -353,3 +353,71 @@ def test_sam2_source_zip_content_checked(tmp_path, monkeypatch):
         z.writestr('别的/文件.py', 'x')
     with zipfile.ZipFile(tmp_path / 'x.zip') as z, pytest.raises(gpuenv.GpuEnvError, match='不该有'):
         gpuenv.sam2_zip_digest(z, pre)
+
+
+def test_web_ui_login_cookie_and_file_scope(monkeypatch, proj, tmp_path):
+    """网页界面（12-15）：进门码只能用一次；登录凭证只认同源（本机别的端口的网页借不了）；
+    网页文件不用登录但只能取 web 文件夹里的；/web/file 只给工程文件夹里的文件；没登录什么数据都拿不到。"""
+    from xiufu import webui
+    P, _ = proj
+    monkeypatch.setattr(server, 'E', server.Engine())
+    monkeypatch.setattr(server, 'SERVER_TOKEN', 'sec_tok_123')
+    st = tmp_path / 'state'; st.mkdir()
+    monkeypatch.setattr(server, 'STATE_DIR', str(st))
+    monkeypatch.setattr(webui, '_secret', None)
+    server.E.adopt(P)
+    c = TestClient(server.app, base_url='http://127.0.0.1:47821')
+    tok = {'X-Xiufu-Token': 'sec_tok_123'}
+
+    # 网页文件：不用登录；跳出 web 文件夹的不给
+    r = c.get('/ui/')
+    assert r.status_code == 200 and "script-src 'self'" in r.headers['content-security-policy']
+    assert c.get('/ui/js/app.js').status_code == 200
+    assert c.get('/ui/../server.py').status_code in (403, 404)
+    assert c.get('/ui/%2e%2e/server.py').status_code in (403, 404)
+
+    # 没登录：数据接口、文件、实时通道都不给
+    assert c.get('/jobs').status_code == 403
+    assert c.post('/web/ticket').status_code == 403
+    assert c.get('/web/login', params={'code': 'guess'}, follow_redirects=False).status_code == 403
+
+    code = c.post('/web/ticket', headers=tok).json()['code']
+    r = c.get('/web/login', params={'code': code}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'] == '/ui/'
+    sc = r.headers['set-cookie']
+    assert 'HttpOnly' in sc and 'SameSite=strict' in sc.replace('Strict', 'strict') and sc.startswith('xiufu_ui_47821=')
+    assert c.get('/web/login', params={'code': code}, follow_redirects=False).status_code == 403      # 只能用一次
+    assert oct(os.stat(st / 'web_secret').st_mode & 0o777) == '0o600'
+
+    same = {'Sec-Fetch-Site': 'same-origin'}
+    assert c.get('/jobs', headers=same).status_code == 200
+    assert c.get('/jobs', headers={'Sec-Fetch-Site': 'same-site'}).status_code == 403                  # 本机别的端口的网页
+    assert c.get('/jobs', headers={'Origin': 'http://127.0.0.1:9999'}).status_code == 403
+    assert c.get('/jobs', headers={'Origin': 'http://localhost:47821'}).status_code == 403            # 主机名不一样也不算同源
+    assert c.post('/cmd', json={}, headers={'Origin': 'http://127.0.0.1:47821', 'Sec-Fetch-Site': 'cross-site'}).status_code == 403
+
+    # 别的端口的凭证名不一样，带过来也没用
+    c2 = TestClient(server.app, base_url='http://127.0.0.1:47822')
+    c2.cookies.set('xiufu_ui_47821', webui.secret(str(st)))
+    assert c2.get('/jobs').status_code == 403
+
+    # 工程文件：只给工程文件夹里的
+    with open(P.path('缓存/测试.txt'), 'w') as f: f.write('ok')
+    assert c.get('/web/file', params={'dir': P.dir, 'path': '缓存/测试.txt'}, headers=same).text == 'ok'
+    outside = tmp_path / '外面.txt'; outside.write_text('secret')
+    for bad in (str(outside), '../../外面.txt', '../' * 8 + 'etc/hosts'):
+        assert c.get('/web/file', params={'dir': P.dir, 'path': bad}, headers=same).status_code == 400
+    os.symlink(str(outside), P.path('缓存/链接.txt'))
+    assert c.get('/web/file', params={'dir': P.dir, 'path': '缓存/链接.txt'}, headers=same).status_code == 400
+
+    # 实时通道：带凭证、同源才连得上
+    ws = 'ws://127.0.0.1:47821/events'
+    with c.websocket_connect(ws, headers={'Origin': 'http://127.0.0.1:47821'}):
+        pass
+    with pytest.raises(WebSocketDisconnect):
+        with c.websocket_connect(ws, headers={'Origin': 'http://127.0.0.1:9999'}):
+            pass
+
+    # 打开文件只开视频、图片、文字
+    with pytest.raises(ValueError):
+        webui.open_file(__file__)          # .py 不开

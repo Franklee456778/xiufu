@@ -1,0 +1,84 @@
+:root, [data-theme="dark"] {
+  --bg: #1b1c1f; --panel: #232428; --card: #2b2d32; --line: #3a3c42; --text: #e7e7ea; --muted: #9a9ca3;
+  --accent: #4f8cff; --accent2: #ffcc33; --danger: #ff5a5a; --ok: #3ccf7a; --stage: #101012; --btn: #34363c; --btnh: #40434a;
+}
+[data-theme="light"] {
+  --bg: #f2f2f4; --panel: #fafafb; --card: #ffffff; --line: #d9d9de; --text: #1d1d20; --muted: #6b6d74;
+  --accent: #2f6fe8; --accent2: #c58a00; --danger: #d93636; --ok: #1d9a55; --stage: #2a2a2e; --btn: #e9e9ed; --btnh: #dcdce2;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.45 "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+button { font: inherit; color: var(--text); background: var(--btn); border: 1px solid var(--line); border-radius: 5px;
+  padding: 3px 9px; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { background: var(--btnh); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--danger); }
+input, select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
+input[type=number] { width: 70px; }
+input[type=checkbox] { vertical-align: -2px; }
+.mono { font-family: ui-monospace, Consolas, Menlo, monospace; }
+.small { font-size: 12px; }
+.muted { color: var(--muted); }
+.grow { flex: 1; }
+.row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0; }
+.warn { color: var(--accent2); }
+.err { color: var(--danger); }
+.okc { color: var(--ok); }
+
+#app { display: grid; grid-template-columns: 230px 1fr 330px; height: 100vh; }
+aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 8px; display: flex; flex-direction: column; }
+#right { border-right: 0; border-left: 1px solid var(--line); display: block; }
+.sec-title { display: flex; gap: 6px; align-items: center; font-weight: 600; margin: 6px 0 4px; }
+#recent .item, .list .item { padding: 4px 6px; border-radius: 5px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+#recent .item:hover, .list .item:hover { background: var(--btn); }
+#recent .item.sel, .list .item.sel { background: var(--accent); color: #fff; }
+#recent .item .x { margin-left: auto; opacity: .5; }
+#recent .path { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item.sel .path { color: #e8eeff; }
+.job { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; margin: 4px 0; }
+.bar { height: 5px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+.bar > i { display: block; height: 100%; background: var(--accent); }
+
+#center { display: flex; flex-direction: column; min-width: 0; }
+#toolbar, #transport { display: flex; gap: 6px; align-items: center; padding: 5px 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#transport { border-bottom: 0; border-top: 1px solid var(--line); }
+.seg { display: flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 5px 0 0 5px; }
+.seg button:last-child { border-radius: 0 5px 5px 0; }
+.chk { display: flex; gap: 3px; align-items: center; }
+.badge { padding: 1px 7px; border-radius: 9px; background: var(--btn); font-size: 11px; color: var(--muted); }
+#stage { position: relative; flex: 1; background: var(--stage); overflow: hidden; outline: none; }
+#stage video, #stage img { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; image-rendering: auto; }
+#stage img { display: none; }
+#stage.pixel video, #stage.pixel img { image-rendering: pixelated; }
+#overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+#stageMsg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #ccc; text-align: center; pointer-events: none; }
+#tc { font-size: 13px; }
+#timeline { height: 118px; width: 100%; display: block; background: var(--panel); border-top: 1px solid var(--line); cursor: pointer; }
+#status { padding: 3px 10px; background: var(--panel); border-top: 1px solid var(--line); min-height: 22px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0 0 8px; }
+.card h3 { margin: 0 0 6px; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.card h3 .grow { flex: 1; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; font-size: 12px; }
+.kv b { font-weight: 400; color: var(--muted); }
+.swatch { width: 18px; height: 18px; border-radius: 4px; border: 1px solid var(--line); display: inline-block; vertical-align: -4px; }
+.segs { font-size: 12px; max-height: 160px; overflow-y: auto; }
+.segs div { display: flex; gap: 8px; }
+.hint { font-size: 12px; color: var(--muted); margin: 4px 0; }
+ul.warns { margin: 4px 0; padding-left: 18px; color: var(--accent2); font-size: 12px; }
+
+#toast { position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%); max-width: 70vw; z-index: 20; }
+#toast div { background: #222; color: #fff; padding: 8px 14px; border-radius: 6px; margin-top: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+#toast div.e { background: #8a1f1f; }
+#modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 30; }
+#modal[hidden] { display: none; }
+#modal .card { min-width: 380px; max-width: 640px; max-height: 80vh; overflow-y: auto; }
+#modal table { border-collapse: collapse; font-size: 12px; }
+#modal td { padding: 2px 10px 2px 0; }
+#modal kbd { background: var(--btn); border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; font-family: inherit; }

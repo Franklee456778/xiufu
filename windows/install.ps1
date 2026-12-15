@@ -213,6 +213,19 @@ if (($userPath -split ';') -notcontains $Bin) {
     Ok "已把 $Bin 加进 PATH（新开的命令行窗口里可以直接用 xiufu）"
 }
 
+# ---- 10b. 桌面和开始菜单的「视频修复工具」图标：双击打开操作界面（网页版，Edge 独立窗口） ----
+try {
+    $ws = New-Object -ComObject WScript.Shell
+    foreach ($dir in @([Environment]::GetFolderPath('Desktop'), (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'))) {
+        $lnk = $ws.CreateShortcut((Join-Path $dir '视频修复工具.lnk'))
+        $lnk.TargetPath = $entry; $lnk.Arguments = 'ui'; $lnk.WorkingDirectory = $Root
+        $lnk.WindowStyle = 7          # 最小化：命令行小窗不挡人，打开界面后自己关
+        $lnk.Description = '视频修复工具（打开操作界面）'
+        $lnk.Save()
+    }
+    Ok '桌面和开始菜单里有了「视频修复工具」图标'
+} catch { Warn "建图标没成功（$($_.Exception.Message)）：可以在命令行里运行 xiufu ui 打开界面" }
+
 # ---- 11. 连接智能体（MCP） ----
 if (-not $NoConnect) {
     Say '连接 Claude（MCP）'

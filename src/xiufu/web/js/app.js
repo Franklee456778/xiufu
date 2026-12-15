@@ -1,0 +1,766 @@
+// 网页界面主程序：状态、和引擎同步、右栏卡片、快捷键、任务。第 1 期 = 打补丁主流程。
+import { get, post, events, q, fileUrl, SOURCE, parseFps, timecode, blockRect, timedKeys, esc, baseName, dirName, sepOf, joinPath, zoomOf } from './api.js';
+import { Viewer } from './viewer.js';
+import { Timeline } from './timeline.js';
+
+const $ = s => document.querySelector(s);
+const LS = {
+  get(k, d) { try { const v = JSON.parse(localStorage.getItem('xiufu.' + k)); return v ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem('xiufu.' + k, JSON.stringify(v)); },
+};
+const JOB_NAMES = {
+  proxy: '做播放用的代理', web: '转网页用预览', export: '导出素材', solve: '一键求解', auto: '自动求解', measure: '测量',
+  preview: '出预览', samples: '渲样张', full: '出成片', qc: '审片', track: '颜色块跟踪', hand: '手画遮罩跟踪',
+  region_track: '替换区跟踪', face: '找脸', face_render: '绿脸出片', upscale: '提升画质', upscale_blur_track: '模糊区跟踪',
+  asset: '做素材', pack: '打包交接', align: '核对对齐',
+};
+const STATES = { queued: '排队', running: '在跑', done: '完成', failed: '失败', cancelled: '已取消' };
+const samePath = (a, b) => String(a).replace(/\\/g, '/').toLowerCase() === String(b).replace(/\\/g, '/').toLowerCase();
+
+class App {
+  constructor() {
+    this.S = {
+      dir: null, data: null, st: null, rev: -1, fps: 24, fpsTxt: '24', N: 1,
+      layer: 'orig', tool: 'V', selBox: null, selBlock: null, selPatch: 0,
+      plan: null, planErr: null, preview: null, samples: null, jobs: {},
+      showRegion: true, dimOutside: true, blockOpacity: LS.get('opacity', 0.6),
+      newOrient: '竖', newColor: '红', exportMode: LS.get('exportMode', '自动'), cuts: '', overlap: true,
+      bitrate: LS.get('bitrate', '80M'), recent: LS.get('recent', []), connected: false, media: {},
+    };
+    document.documentElement.dataset.theme = LS.get('theme', 'dark');
+    this.viewer = new Viewer(this);
+    this.tl = new Timeline(this);
+    this.bind();
+    this.renderRecent(); this.renderRight(); this.renderLayers(); this.setTool('V'); this.renderJobs();
+    this.boot();
+  }
+
+  // ---------- 启动、连接 ----------
+  async boot() {
+    try {
+      const h = await get('/health');
+      this.engineInfo = `引擎 ${h.version || ''}`;
+      const js = await get('/jobs');
+      for (const j of js) this.S.jobs[j.id] = j;
+      this.renderJobs();
+    } catch (e) { this.alert(e.message); }
+    events(m => this.onEvent(m), ok => { this.S.connected = ok; this.renderEngine(); if (ok && this.S.dir) this.reload(); });
+    const last = this.S.recent[0];
+    if (last) this.open(last.dir, true);
+  }
+
+  renderEngine() {
+    $('#engine').innerHTML = this.S.connected ? `<span class="okc">●</span> ${esc(this.engineInfo || '引擎')} 已连接`
+      : '<span class="err">●</span> 后台引擎没连上，正在重连…';
+  }
+
+  // ---------- 工程 ----------
+  async open(dir, quiet = false) {
+    try {
+      const st = await get('/project/status', { dir });
+      this.viewer.pause();
+      Object.assign(this.S, { dir: st.工程, st, data: null, rev: -1, selBox: null, selBlock: null, selPatch: 0, plan: null,
+        preview: null, samples: null, layer: 'orig', media: {} });
+      this.viewer.setSource('', 0);
+      this.viewer.frame = 0;
+      await this.reload();
+      const d = this.S.data;
+      this.S.selBox = d.导出框.length ? d.导出框[0].编号 : null;
+      this.S.selPatch = Math.max(0, (d.补丁 || []).length - 1);
+      this.addRecent(st.工程, d.镜号);
+      await Promise.all([this.loadMedia(), this.loadPreview(), this.loadSamples(), this.refreshPlan()]);
+      this.renderAll();
+      this.status(`打开了 ${d.镜号}`);
+    } catch (e) {
+      if (!quiet) this.alert('打不开工程：' + e.message);
+      else this.status('上次的工程打不开：' + e.message);
+    }
+  }
+
+  async reload() {
+    const S = this.S;
+    if (!S.dir) return;
+    const r = await get('/project/get', { dir: S.dir });
+    S.data = r.value; S.rev = r.版本;
+    const o = S.data.原片, f = parseFps(o.帧率);
+    S.fps = f.fps; S.fpsTxt = Number.isInteger(f.fps) ? String(f.fps) : f.fps.toFixed(3); S.N = o.帧数;
+    this.viewer.setMovie(o.宽, o.高, f.fps, o.帧数);
+    if (!S.data.导出框.some(b => b.编号 === S.selBox)) S.selBox = S.data.导出框.length ? S.data.导出框[0].编号 : null;
+    const b = this.box();
+    if (!b || !b.颜色块.some(c => c.编号 === S.selBlock)) S.selBlock = null;
+    if (S.selPatch >= (S.data.补丁 || []).length) S.selPatch = Math.max(0, (S.data.补丁 || []).length - 1);
+    try { S.st = await get('/project/status', { dir: S.dir }); } catch { /* 状态拿不到不影响 */ }
+    try { S.preview = await get('/project/preview', { dir: S.dir }); } catch { /* 预览状态拿不到不影响 */ }      // 设置一改，预览就旧了
+    try { S.samples = await get('/project/samples', { dir: S.dir }); } catch { /* 同上 */ }
+    this.renderAll();
+    this.schedulePlan();
+  }
+
+  addRecent(dir, shot) {
+    const r = this.S.recent.filter(x => !samePath(x.dir, dir));
+    r.unshift({ dir, shot });
+    this.S.recent = r.slice(0, 20); LS.set('recent', this.S.recent); this.renderRecent();
+  }
+
+  async newProject() {
+    const start = this.S.data ? dirName(this.S.data.原片.文件) : '';
+    const f = (await this.pick('video', start))[0];
+    if (f) await this.create(f);
+  }
+
+  /** 在原片旁边建「修复工程」（那里已经有别的镜头的工程，就叫「修复工程_原片名」） */
+  async create(original, shot) {
+    const folder = dirName(original), sep = sepOf(original), stem = baseName(original).replace(/\.[^.]+$/, '');
+    for (const d of [folder + sep + '修复工程', folder + sep + '修复工程_' + stem]) {
+      let other = false;
+      try {
+        const g = await get('/project/get', { dir: d, path: '原片.文件' });
+        if (samePath(g.value, original)) { await this.open(d); return; }
+        other = true;
+      } catch { /* 这里还没有工程 */ }
+      if (other) continue;
+      try {
+        await post('/project/create', { original, dir: d, source: SOURCE, ...(shot ? { shot } : {}) });
+        await this.open(d);
+      } catch (e) {
+        if (/认不出镜号/.test(e.message)) {
+          const s = prompt('文件名里认不出镜号。请填这个镜头的镜号（如 21镜）：');
+          if (s && s.trim()) await this.create(original, s.trim());
+        } else this.alert('新建工程失败：' + e.message);
+      }
+      return;
+    }
+    this.alert('原片旁边已经有两个别的工程了，请把原片放到单独的文件夹再新建');
+  }
+
+  async openFolder() {
+    const d = (await this.pick('folder', this.S.dir ? dirName(this.S.dir) : ''))[0];
+    if (d) await this.open(d);
+  }
+
+  async pick(kind, start = '') {
+    this.status('请在弹出的窗口里选择…（没看到的话看看任务栏）');
+    try { const r = await post('/web/pick', { kind, start }); this.status(''); return r.路径 || []; }
+    catch (e) { this.alert(e.message); return []; }
+  }
+
+  async reveal(path, open = false) {
+    try { await post('/web/reveal', { path, open }); } catch (e) { this.alert(e.message); }
+  }
+
+  // ---------- 命令、任务 ----------
+  async cmd(name, args = {}) {
+    const S = this.S;
+    if (!S.dir) return null;
+    try {
+      const r = await post('/cmd', { dir: S.dir, cmd: name, args, source: SOURCE, base_rev: S.rev });
+      await this.reload();
+      return r;
+    } catch (e) {
+      if (e.status === 409) { await this.reload(); this.status('工程刚被别人改过，已刷新，请再做一次'); }
+      else { this.alert(e.message); await this.reload().catch(() => {}); }
+      return null;
+    }
+  }
+
+  async job(type, args = {}) {
+    if (!this.S.dir) return null;
+    try {
+      const j = await post('/job', { dir: this.S.dir, type, source: SOURCE, args });
+      this.S.jobs[j.id] = j; this.renderJobs();
+      return j;
+    } catch (e) { this.alert(`${JOB_NAMES[type] || type}：${e.message}`); return null; }
+  }
+
+  running(type, dir = this.S.dir) {
+    return Object.values(this.S.jobs).some(j => j.type === type && samePath(j.dir, dir) && (j.state === 'queued' || j.state === 'running'));
+  }
+
+  onEvent(m) {
+    const S = this.S;
+    if (m.source && m.source !== SOURCE) {
+      const act = m.cmd || (m.job_type && JOB_NAMES[m.job_type]) || m.action || '调用中';
+      $('#agent').textContent = `正在使用：${m.source}（${act}）`;
+      clearTimeout(this.agentT); this.agentT = setTimeout(() => { $('#agent').textContent = ''; }, 15000);
+    }
+    if (m.type === 'project') {
+      if (S.dir && samePath(m.dir, S.dir) && m.rev > S.rev) {
+        this.reload().then(() => { if (m.source && m.source !== SOURCE) this.status(`${m.source} 改了工程（${m.cmd || ''}），已刷新`); });
+      }
+    } else if (m.type === 'progress') {
+      const j = S.jobs[m.id];
+      if (j) { j.progress = { done: m.done, total: m.total }; this.renderJobs(); }
+    } else if (m.type === 'job') {
+      const prev = S.jobs[m.id];
+      S.jobs[m.id] = { ...prev, ...m, type: m.job_type || m.type };
+      this.renderJobs();
+      if (prev && prev.state === m.state) return;
+      if (S.dir && samePath(m.dir, S.dir)) this.jobFinished(S.jobs[m.id]);
+    } else if (m.type === 'preview') {
+      if (S.dir && samePath(m.dir, S.dir)) this.loadPreview();
+    }
+  }
+
+  async jobFinished(j) {
+    const S = this.S, what = JOB_NAMES[j.type] || j.type;
+    if (j.state === 'failed') { this.alert(`${what}失败：${j.error || ''}`); if (j.type === 'proxy' || j.type === 'web') this.viewer.msg(`${what}失败`); return; }
+    if (j.state !== 'done') return;
+    const r = j.result || {};
+    if (j.type === 'proxy') await this.loadMedia();
+    else if (j.type === 'web') { if (S.layer === 'preview') await this.setLayer('preview'); }
+    else if (j.type === 'export') { this.status('导出完成：' + (r.段 || r.文件 || []).length + ' 段'); await this.reload(); }
+    else if (j.type === 'solve') {
+      const a = r.应用 || {};
+      this.status(`求解完成：${a.对齐方式 || ''}${a.接缝可见度 !== undefined ? `，接缝可见度 ${Number(a.接缝可见度).toFixed(2)}` : ''}`);
+      if (j.source === SOURCE) { this.status('求解完成，接着出预览…'); this.job('preview'); }
+    } else if (j.type === 'preview') {
+      await this.loadPreview();
+      if (S.layer === 'preview') await this.setLayer('preview'); else this.status('预览好了：点「看预览」整段播一遍');
+    } else if (j.type === 'samples') {
+      await this.loadSamples();
+      const fs = S.samples ? S.samples.帧 : [];
+      if (fs.length) {
+        await this.setLayer('sample');
+        if (!fs.includes(this.viewer.frame)) this.viewer.seek(fs.reduce((a, b) => Math.abs(b - this.viewer.frame) < Math.abs(a - this.viewer.frame) ? b : a));
+        this.status(`样张好了：${fs.length} 帧（, . 跳上一张 / 下一张）`);
+      }
+    } else if (j.type === 'full') {
+      this.status('成片已出：' + baseName(r.out || ''));
+      await this.reload();
+    } else this.status(`${what}完成`);
+  }
+
+  // ---------- 片源：代理、预览、样张 ----------
+  async loadMedia() {
+    const S = this.S;
+    if (!S.dir) return;
+    try {
+      const r = await get('/web/media', { dir: S.dir, what: '代理' });
+      S.media.代理 = r;
+      if (r.状态 === '有') {
+        if (S.layer !== 'preview') this.viewer.setSource(q(fileUrl(S.dir, r.文件), { v: r.时间 }), r.宽);
+        this.viewer.msg('');
+      } else {
+        this.viewer.setSource('', 0);
+        if (!this.running('proxy')) await this.job('proxy', { web: true });
+        this.viewer.msg(r.状态 === '过期' ? '原片或音频改过，正在重做播放用的代理…' : '第一次打开：正在做播放用的代理（每一帧都能直接跳），做好自动播放…');
+      }
+    } catch (e) { this.viewer.msg('代理：' + e.message); }
+    this.setBadge();
+  }
+
+  async loadPreview() {
+    if (!this.S.dir) return;
+    try { this.S.preview = await get('/project/preview', { dir: this.S.dir }); } catch { this.S.preview = null; }
+    if (this.S.layer === 'preview' && !(this.S.preview && this.S.preview.预览 && this.S.preview.预览.存在)) await this.setLayer('orig');
+    this.renderLayers(); this.renderRight();
+  }
+
+  async loadSamples() {
+    if (!this.S.dir) return;
+    try { this.S.samples = await get('/project/samples', { dir: this.S.dir }); } catch { this.S.samples = null; }
+    if ((this.S.layer === 'sample' || this.S.layer === 'diff') && !this.S.samples) await this.setLayer('orig');
+    this.renderLayers(); this.tl.draw(); this.viewer.refreshLayers();
+  }
+
+  async setLayer(l) {
+    const S = this.S;
+    if (l === 'preview') {
+      const pv = S.preview && S.preview.预览;
+      if (!pv || !pv.存在) { this.toast('还没出预览'); return; }
+      const r = await get('/web/media', { dir: S.dir, what: '预览' }).catch(e => ({ 状态: '错', 问题: e.message }));
+      S.layer = 'preview';
+      if (r.状态 === '有') { this.viewer.setSource(q(fileUrl(S.dir, r.文件), { v: (r.源 || []).join('_') }), r.宽); }
+      else {
+        this.viewer.setSource('', 0);
+        if (!this.running('web')) await this.job('web', { what: '预览' });
+        this.viewer.msg('正在把预览转成网页能播的格式…');
+      }
+    } else {
+      const was = S.layer;
+      S.layer = l;
+      if (was === 'preview') await this.loadMedia();
+    }
+    this.renderLayers(); this.setBadge(); this.viewer.refreshLayers(); this.viewer.draw();
+  }
+
+  setBadge(t) {
+    const S = this.S;
+    let s = t;
+    if (!s) {
+      if (S.layer === 'preview') s = S.preview && S.preview.预览 && !S.preview.预览.设置没变 ? '预览（旧了）' : '预览';
+      else if (S.layer === 'sample' || S.layer === 'diff') {
+        s = S.samples && S.samples.帧.includes(this.viewer.frame) ? (S.layer === 'sample' ? '成片样张' : '差分') + (S.samples.设置没变 ? '' : '（旧了）') : '这帧没样张';
+      } else s = this.viewer.proxyW && this.viewer.proxyW < this.viewer.W ? '代理（缩小过）' : '代理';
+    }
+    $('#srcBadge').textContent = s;
+  }
+
+  // ---------- 导出分段 ----------
+  exportQuery() {
+    const S = this.S;
+    if (S.exportMode === '整条') return { platform: 'H3', max_sec: 0 };
+    if (S.exportMode === '手动') {
+      const c = S.cuts.trim();
+      return c ? { platform: S.overlap ? 'Flow' : 'H3', cuts: c } : { platform: 'H3', max_sec: 0 };
+    }
+    return { platform: 'Flow' };
+  }
+
+  schedulePlan() { clearTimeout(this.planT); this.planT = setTimeout(() => this.refreshPlan().then(() => { this.renderRight(); this.tl.draw(); }), 150); }
+
+  async refreshPlan() {
+    const S = this.S, b = this.box();
+    if (!b) { S.plan = null; S.planErr = null; return; }
+    try { S.plan = await get('/export/plan', { dir: S.dir, box: b.编号, ...this.exportQuery() }); S.planErr = null; }
+    catch (e) { S.plan = null; S.planErr = e.message; }
+  }
+
+  async exportNow() {
+    const S = this.S, b = this.box();
+    if (!b) return;
+    if (S.exportMode === '手动' && !S.cuts.trim()) { this.toast('先填切分时间点（如 6 或 6, 14），或换成「自动」「整条」'); return; }
+    const j = await this.job('export', { box: b.编号, bitrate: S.bitrate, ...this.exportQuery() });
+    if (j) this.status('导出已开始');
+  }
+
+  // ---------- 补丁 ----------
+  async importPatches() {
+    if (!this.S.dir) { this.toast('先打开或新建一个工程'); return; }
+    const fs = (await this.pick('patches', this.S.dir)).sort((a, b) => a.localeCompare(b, 'zh', { numeric: true }));
+    if (!fs.length) return;
+    const r = await this.cmd('patch_import', { files: fs });
+    if (!r || r.补丁 === undefined) return;
+    this.S.selPatch = r.补丁;
+    this.status(`已导入 ${fs.length} 个文件，求解中…`);
+    this.renderRight();
+    await this.job('solve', { patch: r.补丁 });
+  }
+
+  // ---------- 选择 ----------
+  box() { const S = this.S; return S.data && S.data.导出框.find(b => b.编号 === S.selBox); }
+  block() { const b = this.box(); return b && b.颜色块.find(c => c.编号 === this.S.selBlock); }
+  selectBox(id) { this.S.selBox = id; this.S.selBlock = null; this.renderRight(); this.viewer.draw(); this.tl.draw(); this.schedulePlan(); }
+  selectBlock(id) { this.S.selBlock = id; this.renderRight(); this.viewer.draw(); this.tl.draw(); }
+  setTool(t) {
+    this.S.tool = t;
+    document.querySelectorAll('#tools button').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+    this.viewer.draw();
+    this.renderRight();
+  }
+
+  // ---------- 帧 ----------
+  onFrame(n) {
+    const S = this.S;
+    $('#tc').textContent = S.data ? `${timecode(n, S.fps, S.data.原片.时间码)}  ·  第 ${n} 帧 / 共 ${S.N} 帧` : '';
+    this.tl.draw(); this.viewer.draw();
+    const c = this.block(), kd = $('#keyDel');
+    if (kd) kd.disabled = !(c && timedKeys(c).includes(n));
+    const ch = $('#cutHere');
+    if (ch) ch.textContent = `＋当前 ${(n / S.fps).toFixed(2)} 秒`;
+    if (S.layer === 'sample' || S.layer === 'diff') this.setBadge();
+  }
+  onPlayState(p) { $('#playBtn').textContent = p ? '⏸' : '▶︎'; if (!p) this.setBadge(); }
+  onZoom(s) { $('#zoomInfo').textContent = this.S.data ? `${Math.round(s * 100)}%` : ''; }
+
+  jumpKey(dir) {
+    const c = this.block();
+    if (!c) return;
+    const ks = timedKeys(c), n = this.viewer.frame;
+    const t = dir > 0 ? ks.find(k => k > n) : ks.slice().reverse().find(k => k < n);
+    if (t !== undefined) this.viewer.seek(t);
+  }
+  jumpSample(dir) {
+    const fs = this.S.samples ? this.S.samples.帧 : [], n = this.viewer.frame;
+    const t = dir > 0 ? fs.find(k => k > n) : fs.slice().reverse().find(k => k < n);
+    if (t !== undefined) { this.viewer.pause(); this.viewer.seek(t); }
+  }
+
+  // ---------- 画界面 ----------
+  renderAll() { this.renderRight(); this.renderLayers(); this.renderRecent(); this.tl.draw(); this.viewer.draw(); this.onFrame(this.viewer.frame); this.setBadge(); }
+
+  renderRecent() {
+    const S = this.S;
+    $('#recent').innerHTML = S.recent.length ? S.recent.map((r, i) => `
+      <div class="item ${S.dir && samePath(r.dir, S.dir) ? 'sel' : ''}" data-act="openRecent" data-i="${i}" title="${esc(r.dir)}">
+        <div style="min-width:0"><div>${esc(r.shot || baseName(r.dir))}</div><div class="path">${esc(r.dir)}</div></div>
+        <span class="x" data-act="forget" data-i="${i}" title="从列表移除（不删文件）">✕</span></div>`).join('')
+      : '<div class="hint">还没有工程</div>';
+  }
+
+  renderJobs() {
+    const js = Object.values(this.S.jobs).sort((a, b) => String(b.created || '').localeCompare(String(a.created || '')));
+    const live = js.filter(j => j.state === 'queued' || j.state === 'running');
+    const recent = js.filter(j => !(j.state === 'queued' || j.state === 'running')).slice(0, 3);
+    $('#jobs').innerHTML = [...live, ...recent].map(j => {
+      const p = j.progress && j.progress.total ? Math.round(100 * j.progress.done / j.progress.total) : null;
+      const mine = this.S.dir && samePath(j.dir, this.S.dir);
+      return `<div class="job small"><div class="row" style="margin:0"><b>${esc(JOB_NAMES[j.type] || j.type)}</b>
+        <span class="${j.state === 'failed' ? 'err' : j.state === 'done' ? 'okc' : 'muted'}">${STATES[j.state] || j.state}${p !== null && j.state === 'running' ? ` ${p}%` : ''}${j.queue_position > 1 ? `（第 ${j.queue_position} 个）` : ''}</span>
+        <span class="grow"></span>${live.includes(j) ? `<button data-act="cancel" data-id="${esc(j.id)}" title="取消">✕</button>` : ''}</div>
+        ${mine ? '' : `<div class="path muted">${esc(baseName(j.dir))}</div>`}
+        ${j.source && j.source !== SOURCE ? `<div class="muted">${esc(j.source)} 发起</div>` : ''}
+        ${p !== null && live.includes(j) ? `<div class="bar"><i style="width:${p}%"></i></div>` : ''}</div>`;
+    }).join('') || '<div class="hint">没有任务在跑</div>';
+  }
+
+  renderLayers() {
+    const S = this.S, pv = S.preview && S.preview.预览 && S.preview.预览.存在, sm = !!S.samples;
+    const ls = [['orig', '原片', true], ['preview', '预览', pv], ['sample', '成片样张', sm], ['diff', '差分', sm]];
+    $('#layers').innerHTML = ls.filter(l => l[2]).map(([k, t]) => `<button class="${S.layer === k ? 'on' : ''}" data-layer="${k}">${t}</button>`).join('');
+  }
+
+  renderRight() {
+    const S = this.S, el = $('#right');
+    if (!S.data) {
+      el.innerHTML = `<div class="card"><h3>还没打开工程</h3><div class="hint">点左上「＋ 新建」选原片：软件在原片旁边建「修复工程」文件夹。
+        已经有工程的，点「打开」选那个工程文件夹。</div></div>`;
+      return;
+    }
+    const keep = el.scrollTop;
+    el.innerHTML = [this.cardShot(), this.cardBoxes(), this.cardBlocks(), this.cardExport(), this.cardPatches(), this.cardOutput()].join('');
+    el.scrollTop = keep;
+    this.onFrame(this.viewer.frame);
+  }
+
+  cardShot() {
+    const S = this.S, d = S.data, o = d.原片, st = S.st || {};
+    const lack = st.还差 || [];
+    return `<div class="card"><h3>${esc(d.镜号)}<span class="grow"></span><button data-act="revealDir" title="在资源管理器 / 访达里打开工程文件夹">工程文件夹</button></h3>
+      <div class="kv"><b>原片</b><span title="${esc(o.文件)}">${esc(baseName(o.文件))}</span>
+      <b>画面</b><span>${o.宽}×${o.高} · ${S.fpsTxt} 帧/秒 · ${o.帧数} 帧</span>
+      ${o.时间码 ? `<b>时间码</b><span>${esc(o.时间码)}</span>` : ''}
+      <b>声音</b><span>${d.音频 ? esc(baseName(d.音频)) : '原片自带'}</span></div>
+      ${lack.length ? `<ul class="warns">${lack.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`;
+  }
+
+  cardBoxes() {
+    const S = this.S, bs = S.data.导出框, b = this.box();
+    const seg = ['竖', '横'].map(o => `<button class="${S.newOrient === o ? 'on' : ''}" data-act="newOrient" data-v="${o}">${o}</button>`).join('');
+    return `<div class="card"><h3>导出框<span class="grow"></span><span class="seg">${seg}</span>
+      <button class="${S.tool === 'B' ? 'on' : ''}" data-act="tool" data-v="B" title="在画面上拖出导出框">画框（B）</button></h3>
+      <div class="list">${bs.map(x => `<div class="item ${x.编号 === S.selBox ? 'sel' : ''}" data-act="selBox" data-id="${x.编号}">
+        ${esc(x.名字)} · ${x.方向} · 放大 ×${zoomOf(x).toFixed(2)}<span class="grow"></span><span class="small">${x.颜色块.length ? x.颜色块.length + ' 块' : ''}</span></div>`).join('')}</div>
+      ${b ? `<div class="row small">x <input type="number" id="bx" value="${b.框[0]}"> y <input type="number" id="by" value="${b.框[1]}">
+          宽 <input type="number" id="bw" value="${b.框[2]}"> <button data-act="boxApply">对齐</button></div>
+        <div class="row"><button data-act="boxOrient">换${b.方向 === '竖' ? '横' : '竖'}版</button>
+          <button data-act="boxWhole" ${b.入点 === null && b.出点 === null ? 'disabled' : ''} title="入点出点清掉，整条导出">整条</button>
+          <span class="muted small">入点 ${b.入点 ?? '开头'} · 出点 ${b.出点 ?? '结尾'}</span><span class="grow"></span>
+          <button class="danger" data-act="boxRemove">删除</button></div>
+        <div class="hint">I / O 把入点、出点设到当前帧；时间轴上拖黄色两头也行。</div>`
+        : `<div class="hint">按 B（或上面「画框」）在画面上拖出导出框，比例按竖 9:16 / 横 16:9 锁定。</div>`}</div>`;
+  }
+
+  cardBlocks() {
+    const S = this.S, b = this.box();
+    if (!b) return '';
+    const c = this.block();
+    const sw = (k, on) => `<button class="${on ? 'on' : ''}" data-act="${c ? 'blockColor' : 'newColor'}" data-v="${k}"><span class="swatch" style="background:${k === '红' ? '#f00' : k === '黑' ? '#000' : '#0f0'}"></span> ${k}</button>`;
+    const kind = x => x.手画 ? '手画遮罩' : (x.人脸 !== undefined && x.人脸 !== null && x.人脸 !== false) ? '人脸涂绿' : timedKeys(x).length ? `${timedKeys(x).length} 个关键帧` : '整段固定';
+    const editable = c && !c.手画 && !(c.人脸 !== undefined && c.人脸 !== null && c.人脸 !== false) && !(c.遮罩 && (c.遮罩.引用 || []).length);
+    return `<div class="card"><h3>颜色块<span class="grow"></span>
+      <button class="${S.tool === 'C' ? 'on' : ''}" data-act="tool" data-v="C" title="在导出框里拖出颜色块">画块（C）</button></h3>
+      <div class="list">${b.颜色块.map(x => `<div class="item ${x.编号 === S.selBlock ? 'sel' : ''}" data-act="selBlock" data-id="${x.编号}">
+        <span class="swatch" style="background:${x.颜色 === '红' ? '#f00' : x.颜色 === '黑' ? '#000' : '#0f0'}"></span> #${x.编号}
+        <span class="grow"></span><span class="small">${kind(x)}</span></div>`).join('') || '<div class="hint">这个框里还没有颜色块</div>'}</div>
+      <div class="row">${['红', '黑', '绿'].map(k => sw(k, c ? c.颜色 === k : S.newColor === k)).join('')}</div>
+      ${c ? (editable ? `<div class="row"><button data-act="keySet" title="Shift+K">打关键帧</button>
+          <button id="keyDel" data-act="keyRemove">删这帧关键帧</button>
+          <button data-act="blockFix" ${timedKeys(c).length ? '' : 'disabled'} title="去掉关键帧，整段固定在现在的位置">整段固定</button>
+          <span class="grow"></span><button class="danger" data-act="blockRemove">删除</button></div>
+          <div class="hint">拖动、拉边改位置：没关键帧的块整段跟着改；有关键帧的在当前帧打关键帧。[ ] 跳上 / 下一个关键帧。</div>`
+        : `<div class="row"><span class="hint">${kind(c)}的颜色块在第 2 期的网页界面里编辑（现在可在 Mac 程序里改，或让 Claude 改）。</span><span class="grow"></span><button class="danger" data-act="blockRemove">删除</button></div>`)
+        : '<div class="hint">按 C 在选中的导出框里拖出颜色块；上面选颜色。</div>'}
+      <div class="row small">显示浓度 <input type="range" min="0.1" max="1" step="0.05" value="${S.blockOpacity}" data-chg="opacity" style="flex:1"></div></div>`;
+  }
+
+  cardExport() {
+    const S = this.S, b = this.box();
+    if (!b) return '';
+    const modes = [['自动', '自动 ≤8 秒'], ['整条', '整条'], ['手动', '手动切']];
+    const desc = { 自动: '按 Flow 规格自动切：每段不超过 8 秒，段间留 2 秒重叠。', 整条: '一整条导出（H3 等能生成长段的平台）。', 手动: '在填的秒数处切开。' }[S.exportMode];
+    const p = S.plan;
+    const recs = (S.data.导出档案 || []).filter(r => r.导出框 === b.编号).slice(-2).reverse();
+    return `<div class="card"><h3>导出生成素材</h3>
+      <div class="row"><span class="seg">${modes.map(([k, t]) => `<button class="${S.exportMode === k ? 'on' : ''}" data-act="exportMode" data-v="${k}">${t}</button>`).join('')}</span></div>
+      ${S.exportMode === '手动' ? `<div class="row"><input id="cuts" data-chg="cuts" placeholder="切分秒数，如 6, 14" value="${esc(S.cuts)}" style="flex:1">
+        <button id="cutHere" data-act="cutHere">＋当前</button></div>
+        <div class="row small"><label class="chk"><input type="checkbox" data-chg="overlap" ${S.overlap ? 'checked' : ''}> 段间留 2 秒重叠（Flow）</label></div>` : ''}
+      <div class="hint">${desc}</div>
+      ${S.planErr ? `<div class="err small">${esc(S.planErr)}</div>` : p ? `<div class="small muted">${esc(p.平台)}${p.规格 ? ' · ' + esc(p.规格) : ''} · 放大 ×${Number(p.放大倍数).toFixed(2)}</div>
+        <div class="segs">${p.段.map(sg => `<div><span>第 ${sg.段} 段</span><span class="mono">${sg.起帧}–${sg.止帧}</span><span>${sg.时长.toFixed(2)} 秒</span>${sg.平台时长 ? `<span class="muted">平台按 ${sg.平台时长} 秒</span>` : ''}</div>`).join('')}</div>
+        ${p.警告 && p.警告.length ? `<ul class="warns">${p.警告.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}` : ''}
+      <div class="row">码率 <input id="bitrate" data-chg="bitrate" value="${esc(S.bitrate)}" style="width:70px">
+        <span class="grow"></span><button class="primary" data-act="export" ${this.running('export') ? 'disabled' : ''}>导出素材</button></div>
+      ${recs.map(r => `<div class="small" style="margin-top:6px"><div class="muted">已导出 · ${esc(r.平台)} · ${esc(r.时间)}</div>
+        ${r.段.map(sg => `<div class="row" style="margin:1px 0"><span title="${esc(sg.文件)}" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(baseName(sg.文件))}</span>
+          <button data-act="revealRel" data-p="${esc(sg.文件)}">显示</button></div>`).join('')}</div>`).join('')}</div>`;
+  }
+
+  cardPatches() {
+    const S = this.S, ps = S.data.补丁 || [], p = ps[S.selPatch];
+    const a = (p && p.自动) || {};
+    const num = (v, k = 2) => (v === null || v === undefined ? '—' : Number(v).toFixed(k));
+    const smooth = p && ((p.衔接 && p.衔接.方式) || '慢衔接') === '慢衔接';
+    return `<div class="card"><h3>补丁<span class="grow"></span><button class="primary" data-act="importPatches" title="选生成回来的补丁（Flow 多段一起选）">导入补丁…</button></h3>
+      <div class="list">${ps.map((x, i) => `<div class="item ${i === S.selPatch ? 'sel' : ''}" data-act="selPatch" data-i="${i}">
+        ${esc(x.名字)}<span class="grow"></span><span class="small">${(x.段 || []).length} 段${x.停用 ? ' · 停用' : ''}</span></div>`).join('')
+        || '<div class="hint">生成平台做好的补丁拿回来后点「导入补丁…」：软件自动改名、认出是哪次导出的、求解，接着出预览。</div>'}</div>
+      ${p ? `<div class="kv" style="margin-top:6px">
+          <b>对齐</b><span>${esc(a.对齐方式 || (this.running('solve') ? '求解中…' : '还没求解'))}</span>
+          <b>接缝可见度</b><span>${num(a.接缝可见度)}${a.最差一段 !== undefined ? `（最差一段 ${num(a.最差一段)}）` : ''}</span>
+          <b>调色</b><span>${esc(a.调色说明 || a.调色 || '—')}</span>
+          <b>清晰度</b><span>${a.清晰度 && a.清晰度.比 !== undefined ? `补丁/原片 ${num(a.清晰度.比)}` : '—'}</span>
+          ${a.顺带换掉别人 ? `<b>顺带换掉别人</b><span class="warn">${num(a.顺带换掉别人)}</span>` : ''}
+          ${p.范围 ? `<b>只用</b><span>第 ${p.范围[0]}–${p.范围[1]} 帧 <button data-act="patchWhole">整段都用</button></span>` : ''}</div>
+        ${(a.测量警告 || []).length ? `<ul class="warns">${a.测量警告.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+        ${(p.段 || []).length > 1 ? `<div class="row small">多段衔接 <span class="seg">
+          <button class="${smooth ? 'on' : ''}" data-act="join" data-v="慢衔接">光流平滑</button>
+          <button class="${smooth ? '' : 'on'}" data-act="join" data-v="叠化">交叉叠化</button></span></div>` : ''}
+        <div class="row"><button data-act="solve" ${this.running('solve') ? 'disabled' : ''}>重新求解</button>
+          <button data-act="patchToggle">${p.停用 ? '启用' : '停用'}</button>
+          ${a.证据图 ? `<button data-act="openRel" data-p="${esc(a.证据图)}">证据图</button>` : ''}</div>
+        <div class="hint">替换区（紫框）由求解自动定；时间轴上拖紫条两头只用一段，拖中间整体挪。</div>` : ''}</div>`;
+  }
+
+  cardOutput() {
+    const S = this.S, info = S.preview || {}, pv = info.预览, rv = info.审核;
+    const fresh = pv && pv.存在 && pv.设置没变, reviewed = rv && rv.设置没变;
+    const vers = (S.data.成片 || []).slice().reverse().slice(0, 4);
+    const sm = S.samples;
+    return `<div class="card"><h3>预览和出片</h3>
+      <div class="small ${fresh ? (reviewed ? 'okc' : '') : 'warn'}">${!pv || !pv.存在 ? '还没出预览' : fresh ? (reviewed ? '预览是最新的，已看过 ✓' : '预览是最新的，还没看') : '预览旧了：设置改过，重出一条'}</div>
+      <div class="row"><button data-act="preview" ${this.running('preview') ? 'disabled' : ''}>${pv && pv.存在 ? '重出预览' : '出预览'}</button>
+        <button data-act="viewPreview" ${pv && pv.存在 ? '' : 'disabled'}>看预览</button>
+        <button data-act="reviewed" ${fresh && !reviewed ? '' : 'disabled'} title="整段看过了、没问题，记下来">看过了，没问题</button></div>
+      <div class="row"><button data-act="samples" ${this.running('samples') ? 'disabled' : ''} title="开头、四分点、结尾和当前帧">渲样张</button>
+        <span class="small muted">${sm ? `${sm.帧.length} 帧${sm.设置没变 ? '' : '（旧了）'} · , . 跳上 / 下一张` : ''}</span></div>
+      <div class="row"><button class="primary" data-act="full" ${this.running('full') ? 'disabled' : ''}>出成片（H.265 10 位）</button>
+        ${pv && !reviewed ? '<span class="small warn">还没确认看过预览</span>' : ''}</div>
+      ${vers.map(v => `<div class="row small"><span style="flex:1">V${v.V} · ${esc(baseName(v.文件))}<span class="muted"> ${esc(v.时间 || '')}</span></span>
+        <button data-act="openRel" data-p="${esc(v.文件)}">播放</button><button data-act="revealRel" data-p="${esc(v.文件)}">显示</button></div>`).join('')}</div>`;
+  }
+
+  // ---------- 操作 ----------
+  async act(name, el) {
+    const S = this.S, v = el.dataset.v, b = this.box(), c = this.block(), f = this.viewer.frame;
+    switch (name) {
+      case 'new': return this.newProject();
+      case 'open': return this.openFolder();
+      case 'openRecent': return this.open(S.recent[+el.dataset.i].dir);
+      case 'forget': S.recent.splice(+el.dataset.i, 1); LS.set('recent', S.recent); return this.renderRecent();
+      case 'cancel': return post(`/job/${encodeURIComponent(el.dataset.id)}/cancel`).catch(e => this.alert(e.message));
+      case 'theme': { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; LS.set('theme', t); this.tl.draw(); return; }
+      case 'help': return this.help();
+      case 'undo': return this.cmd('undo');
+      case 'redo': return this.cmd('redo');
+      case 'fit': return this.viewer.fit();
+      case 'z100': return this.viewer.zoomTo(1);
+      case 'first': this.viewer.pause(); return this.viewer.seek(0);
+      case 'last': this.viewer.pause(); return this.viewer.seek(S.N - 1);
+      case 'prev': this.viewer.pause(); return this.viewer.seek(f - 1);
+      case 'next': this.viewer.pause(); return this.viewer.seek(f + 1);
+      case 'play': return this.viewer.toggle();
+      case 'mute': this.viewer.video.muted = !this.viewer.video.muted; $('#muteBtn').textContent = this.viewer.video.muted ? '🔇' : '🔊'; return;
+      case 'revealDir': return this.reveal(S.dir, true);
+      case 'revealRel': return this.reveal(joinPath(S.dir, el.dataset.p));
+      case 'openRel': return this.reveal(joinPath(S.dir, el.dataset.p), true);
+      case 'tool': return this.setTool(S.tool === v ? 'V' : v);
+      case 'newOrient': S.newOrient = v; return this.renderRight();
+      case 'newColor': S.newColor = v; return this.renderRight();
+      case 'selBox': return this.selectBox(+el.dataset.id);
+      case 'selBlock': return this.selectBlock(+el.dataset.id);
+      case 'selPatch': S.selPatch = +el.dataset.i; this.renderRight(); this.tl.draw(); return this.viewer.draw();
+      case 'boxApply': return this.cmd('box_set', { box: b.编号, rect: [+$('#bx').value, +$('#by').value, +$('#bw').value] });
+      case 'boxOrient': return this.cmd('box_set', { box: b.编号, orient: b.方向 === '竖' ? '横' : '竖' });
+      case 'boxWhole': return this.cmd('box_set', { box: b.编号, in_frame: null, out_frame: null });
+      case 'boxRemove': return this.deleteSel(true);
+      case 'blockColor': return this.cmd('block_set', { block: c.编号, color: v });
+      case 'keySet': return c && this.cmd('key_set', { block: c.编号, frame: f });
+      case 'keyRemove': return c && this.cmd('key_remove', { block: c.编号, frame: f });
+      case 'blockFix': return c && this.cmd('block_set', { block: c.编号, rect: blockRect(c, f).map(x => Math.round(x * 100) / 100) });
+      case 'blockRemove': return this.deleteSel();
+      case 'exportMode': S.exportMode = v; LS.set('exportMode', v); this.renderRight(); return this.schedulePlan();
+      case 'cutHere': {
+        const t = (f / S.fps).toFixed(2).replace(/\.?0+$/, '');
+        S.cuts = S.cuts.trim() ? `${S.cuts.trim()}, ${t}` : t; this.renderRight(); return this.schedulePlan();
+      }
+      case 'export': return this.exportNow();
+      case 'importPatches': return this.importPatches();
+      case 'solve': return this.job('solve', { patch: S.selPatch });
+      case 'patchToggle': return this.cmd('param_set', { path: `补丁.${S.selPatch}.停用`, value: !S.data.补丁[S.selPatch].停用 });
+      case 'patchWhole': return this.cmd('patch_range', { patch: S.selPatch, clear: true });
+      case 'join': return this.cmd('param_set', { path: `补丁.${S.selPatch}.衔接`, value: v === '慢衔接' ? { 方式: '慢衔接', 纹理帧: 12, 形状帧: 24 } : null });
+      case 'preview': return this.job('preview');
+      case 'viewPreview': await this.setLayer('preview'); this.viewer.seek(0); return;
+      case 'reviewed': { const pv = S.preview.预览; await this.cmd('review_mark', { preview_job: pv.任务 || '', fingerprint: pv.指纹 || '' }); return this.loadPreview(); }
+      case 'samples': {
+        const N = S.N, fr = [...new Set([0, Math.floor(N / 4), Math.floor(N / 2), Math.floor(3 * N / 4), N - 1, f])].sort((x, y) => x - y);
+        const j = await this.job('samples', { frames: fr });
+        if (j) this.status(`正在渲样张：第 ${fr.join('、')} 帧`);
+        return;
+      }
+      case 'full': {
+        const j = await this.job('full');
+        if (j) this.status('正在出成片（H.265 10 位）…');
+        return;
+      }
+    }
+  }
+
+  async deleteSel(boxOnly = false) {
+    const S = this.S;
+    if (!boxOnly && S.selBlock !== null) { const id = S.selBlock; S.selBlock = null; await this.cmd('block_remove', { block: id }); return; }
+    if (S.selBox !== null) {
+      const b = this.box();
+      if (b && b.颜色块.length && !confirm(`删掉「${b.名字}」和里面的 ${b.颜色块.length} 个颜色块？（可以撤销）`)) return;
+      await this.cmd('box_remove', { box: S.selBox });
+    }
+  }
+
+  chg(name, el) {
+    const S = this.S;
+    if (name === 'opacity') { S.blockOpacity = +el.value; LS.set('opacity', S.blockOpacity); this.viewer.draw(); }
+    else if (name === 'cuts') { S.cuts = el.value; this.schedulePlan(); }
+    else if (name === 'overlap') { S.overlap = el.checked; this.schedulePlan(); }
+    else if (name === 'bitrate') { S.bitrate = el.value.trim() || '80M'; LS.set('bitrate', S.bitrate); }
+  }
+
+  help() {
+    const rows = [
+      ['空格', '播放 / 暂停（按住拖动 = 平移画面）'], ['J / K / L', '倒放 / 停 / 快放（多按几下加速）'], ['← / →', '上一帧 / 下一帧（加 Shift 跳 10 帧）'],
+      ['Home / End', '首帧 / 末帧'], ['V / B / C', '选择 / 画导出框 / 画颜色块'], ['I / O', '导出框入点 / 出点设到当前帧（加 Alt 清掉）'],
+      ['Shift+K', '颜色块打关键帧'], ['[ / ]', '上 / 下一个关键帧'], [', / .', '上 / 下一张样张'], ['M', '显示 / 隐藏替换区'],
+      ['F', '画面全屏'], ['Delete', '删除选中的颜色块（没选块就删导出框）'], ['Ctrl+Z / Ctrl+Shift+Z', '撤销 / 重做'],
+      ['Ctrl+0 / Ctrl+1', '适合窗口 / 100%'], ['滚轮', '以鼠标为中心缩放'], ['右键拖、中键拖、Alt+拖', '平移'], ['Ctrl+N / Ctrl+O', '新建 / 打开工程'],
+    ];
+    this.modal(`<h3>快捷键<span class="grow"></span><button data-act="closeModal">关闭</button></h3>
+      <table>${rows.map(([k, t]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(t)}</td></tr>`).join('')}</table>`);
+  }
+
+  modal(html) { $('#modalBody').innerHTML = html; $('#modal').hidden = false; }
+  closeModal() { $('#modal').hidden = true; }
+
+  status(t) { $('#status').textContent = t || ''; }
+  toast(t, err = false) {
+    const d = document.createElement('div'); d.textContent = t; if (err) d.className = 'e';
+    $('#toast').appendChild(d); setTimeout(() => d.remove(), err ? 7000 : 3500);
+  }
+  alert(t) { this.toast(t, true); this.status(t); }
+
+  // ---------- 事件绑定、快捷键 ----------
+  bind() {
+    document.addEventListener('click', e => {
+      const el = e.target.closest('[data-act],[data-tool],[data-layer]');
+      if (!el) { if (e.target === $('#modal')) this.closeModal(); return; }
+      if (el.dataset.tool) return this.setTool(el.dataset.tool);
+      if (el.dataset.layer) return this.setLayer(el.dataset.layer);
+      if (el.dataset.act === 'closeModal') return this.closeModal();
+      if (el.dataset.act === 'forget') e.stopPropagation();
+      this.act(el.dataset.act, el);
+    });
+    document.addEventListener('change', e => { const el = e.target.closest('[data-chg]'); if (el) this.chg(el.dataset.chg, el); });
+    document.addEventListener('input', e => { const el = e.target.closest('[data-chg="opacity"],[data-chg="cuts"]'); if (el) this.chg(el.dataset.chg, el); });
+    $('#showRegion').addEventListener('change', e => { this.S.showRegion = e.target.checked; this.viewer.draw(); });
+    window.addEventListener('keydown', e => this.key(e));
+    window.addEventListener('keyup', e => {
+      if (e.code === 'Space' && this.spaceHeld) {
+        this.spaceHeld = false; this.viewer.spaceDown = false;
+        if (!this.spacePanned) this.viewer.toggle();
+      }
+    });
+    window.addEventListener('beforeunload', () => this.viewer.pause());
+  }
+
+  key(e) {
+    const S = this.S, V = this.viewer, k = e.key, mod = e.ctrlKey || e.metaKey;
+    if (!$('#modal').hidden) { if (k === 'Escape') this.closeModal(); return; }
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) { if (k === 'Escape') t.blur(); return; }
+    if (mod) {
+      const lk = k.toLowerCase();
+      if (lk === 'z') { e.preventDefault(); this.cmd(e.shiftKey ? 'redo' : 'undo'); }
+      else if (lk === 'y') { e.preventDefault(); this.cmd('redo'); }
+      else if (k === '0') { e.preventDefault(); V.fit(); }
+      else if (k === '1') { e.preventDefault(); V.zoomTo(1); }
+      else if (k === '=' || k === '+') { e.preventDefault(); V.zoomTo(V.s * 1.25); }
+      else if (k === '-') { e.preventDefault(); V.zoomTo(V.s / 1.25); }
+      else if (lk === 'n') { e.preventDefault(); this.newProject(); }
+      else if (lk === 'o') { e.preventDefault(); this.openFolder(); }
+      return;
+    }
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (!e.repeat) { this.spaceHeld = true; this.spacePanned = false; V.spaceDown = true; }
+      return;
+    }
+    if (!S.data) return;
+    const f = V.frame, step = e.shiftKey ? 10 : 1;
+    switch (e.code) {
+      case 'ArrowLeft': e.preventDefault(); V.pause(); V.seek(f - step); return;
+      case 'ArrowRight': e.preventDefault(); V.pause(); V.seek(f + step); return;
+      case 'Home': e.preventDefault(); V.pause(); V.seek(0); return;
+      case 'End': e.preventDefault(); V.pause(); V.seek(S.N - 1); return;
+      case 'KeyJ': return V.jkl('j');
+      case 'KeyK': if (e.shiftKey) { const c = this.block(); if (c) this.cmd('key_set', { block: c.编号, frame: f }); return; } return V.jkl('k');
+      case 'KeyL': return V.jkl('l');
+      case 'KeyV': return this.setTool('V');
+      case 'KeyB': return this.setTool('B');
+      case 'KeyC': return this.setTool('C');
+      case 'KeyM': S.showRegion = !S.showRegion; $('#showRegion').checked = S.showRegion; return V.draw();
+      case 'KeyF': if (document.fullscreenElement) document.exitFullscreen(); else $('#stage').requestFullscreen().catch(() => {}); return;
+      case 'KeyI': case 'KeyO': {
+        const b = this.box();
+        if (!b) { this.toast('先选一个导出框'); return; }
+        return this.cmd('box_set', { box: b.编号, [e.code === 'KeyI' ? 'in_frame' : 'out_frame']: e.altKey ? null : f });
+      }
+      case 'BracketLeft': return this.jumpKey(-1);
+      case 'BracketRight': return this.jumpKey(1);
+      case 'Comma': return this.jumpSample(-1);
+      case 'Period': return this.jumpSample(1);
+      case 'Delete': case 'Backspace': e.preventDefault(); return this.deleteSel();
+      case 'Escape': if (S.tool !== 'V') this.setTool('V'); else if (S.selBlock !== null) this.selectBlock(null); return;
+      case 'Slash': if (e.shiftKey) this.help(); return;
+    }
+  }
+}
+
+const app = new App();
+window.xiufu = app;
+
+/** 帧号核对（开发、验收用）：随机跳 count 帧，每帧把画面的亮度和引擎解的同一帧比，看是不是正好那一帧（前后各 2 帧里最像的）。 */
+window.xiufuFrameCheck = async (count = 200) => {
+  const S = app.S, V = app.viewer, v = V.video;
+  if (!S.dir || !V.src) return '先打开工程、等代理好';
+  const N = S.N, bad = [], cv = document.createElement('canvas'), g = cv.getContext('2d', { willReadFrequently: true });
+  const wait = n => new Promise(res => {
+    const t0 = performance.now();
+    const chk = () => (V.shown === n && !v.seeking && V.inflight === null) || performance.now() - t0 > 3000 ? res() : requestAnimationFrame(chk);
+    chk();
+  });
+  const corr = (a, b) => {
+    let ma = 0, mb = 0; for (let i = 0; i < a.length; i++) { ma += a[i]; mb += b[i]; } ma /= a.length; mb /= b.length;
+    let sab = 0, saa = 0, sbb = 0; for (let i = 0; i < a.length; i++) { const x = a[i] - ma, y = b[i] - mb; sab += x * y; saa += x * x; sbb += y * y; }
+    return sab / Math.sqrt(saa * sbb + 1e-9);
+  };
+  const frames = Array.from({ length: count }, () => Math.floor(Math.random() * N));
+  for (const n of frames) {
+    V.pause(); V.seek(n, true); await wait(n);
+    const cand = [n - 2, n - 1, n, n + 1, n + 2].filter(x => x >= 0 && x < N);
+    const L = await get('/frame/luma', { dir: S.dir, frames: cand.join(',') });
+    const k = v.videoWidth / S.data.原片.宽;
+    cv.width = L.w; cv.height = L.h;
+    g.drawImage(v, 0, 0, L.w * L.f * k, L.h * L.f * k, 0, 0, L.w, L.h);
+    const px = g.getImageData(0, 0, L.w, L.h).data, mine = new Float32Array(L.w * L.h);
+    for (let i = 0; i < mine.length; i++) mine[i] = 0.2126 * px[4 * i] + 0.7152 * px[4 * i + 1] + 0.0722 * px[4 * i + 2];
+    let best = null, bs = -2;
+    for (const fr of L.frames) {
+      const bin = atob(fr.y), u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const c = corr(mine, new Float32Array(u8.buffer));
+      if (c > bs) { bs = c; best = fr.n; }
+    }
+    if (best !== n) bad.push({ 要: n, 画面像: best, 显示: V.shown, 相关: +bs.toFixed(4) });
+  }
+  return { 核对: frames.length, 不对: bad.length, 明细: bad.slice(0, 20) };
+};

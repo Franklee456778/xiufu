@@ -36,6 +36,10 @@ if ($userPath -and (($userPath -split ';') -contains $Bin)) {
     [Environment]::SetEnvironmentVariable('Path', ((($userPath -split ';') | Where-Object { $_ -and $_ -ne $Bin }) -join ';'), 'User')
     Write-Host '已从 PATH 去掉'
 }
+foreach ($dir in @([Environment]::GetFolderPath('Desktop'), (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'))) {
+    $lnk = Join-Path $dir '视频修复工具.lnk'
+    if (Test-Path $lnk) { Remove-Item -Force $lnk; Write-Host '已删掉图标：' $lnk }
+}
 $why = ''
 try { Remove-Item -Recurse -Force $Root } catch {
     $why = $_.Exception.Message

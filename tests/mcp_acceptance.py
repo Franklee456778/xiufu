@@ -2,7 +2,7 @@
 
 流程和新镜头一样：新建工程 → 导入两段补丁（自动改名）→ 测量（自动填起点、变换）→ 设参数 → 样张 → 看差分图 → 出整条。
 为了能逐字节比，参数照抄第18镜设置单（变换也用设置单里那组手抄的数，测量值只拿来核对）。
-用法：.venv/bin/python tests/mcp_acceptance.py 临时目录
+用法：XIUFU_S18=第18镜文件夹 .venv/bin/python tests/mcp_acceptance.py 临时目录
 """
 import asyncio, hashlib, json, os, subprocess, sys
 
@@ -10,7 +10,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S18 = '<工作区>/01-项目/《片A》/第18镜'
+S18 = os.environ.get('XIUFU_S18') or sys.exit('先设环境变量 XIUFU_S18 = 第18镜文件夹（里面有 工具/设置单.py 和 成品/）')
 DELIVERED_MD5 = '0c918d750499fdc7e3e2b134b1115d54'   # 成品/ZB_20260101_18镜改人脸.mp4 的视频数据
 
 

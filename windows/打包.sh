@@ -28,7 +28,7 @@ bom windows/使用说明.txt "$OUT/使用说明.txt" crlf
 bom windows/第三方许可.txt "$OUT/第三方许可.txt" crlf
 
 # 隐私：包里不许有本机路径、用户名、电脑名、邮箱、账号。用户名、电脑名、邮箱打包时现取（不写死在脚本里：脚本本身也不能带个人信息）
-ME="$(whoami)|$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+ME="$(whoami)|$(scutil --get LocalHostName 2>/dev/null || hostname -s)$(pwd -P | awk -F/ '$2=="Volumes"{print "|"$3}')"     # 再加仓库所在的移动硬盘名
 EM="$(git config user.email 2>/dev/null || true)"; [ -n "$EM" ] && ME="$ME|$(printf '%s' "$EM" | sed 's/[.[\*^$+?(){}|]/\\&/g')"
 if grep -rIl -i -E "/Volumes/|/Users/|@gmail|\.local/share/claude|$ME" "$OUT"; then
     echo "包里有本机路径或个人信息（上面列的文件），没打包"; exit 1

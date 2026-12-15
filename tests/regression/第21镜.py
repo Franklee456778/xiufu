@@ -5,7 +5,7 @@
 import glob, hashlib, os, sys
 import numpy as np, cv2
 
-R = '<工作区>/01-项目/《片B》/第21镜'
+R = os.environ.get('XIUFU_S21') or sys.exit('先设环境变量 XIUFU_S21 = 第21镜文件夹')
 V2 = R + '/ZB_20260103_21镜头_改动V2.mp4'
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H = 1920, 1080

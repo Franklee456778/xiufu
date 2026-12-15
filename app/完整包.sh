@@ -76,7 +76,8 @@ cp -R 完整包/许可证 "$PKG/许可证"                 # GPLv3、Apache-2.0 
 for f in LICENSE LICENSE_cctorch; do [ -f "$E/sam2/$f" ] || { echo "SAM 2 源码里缺 $f"; exit 1; }; done
 
 echo "== 查隐私（包里不能有本机路径、用户名）"
-if grep -r -l -a -E "$(whoami)|$(scutil --get LocalHostName)" "$PKG" 2>/dev/null | head -5 | grep .; then
+VOL="$(cd "$ROOT" && pwd -P | awk -F/ '$2=="Volumes"{print "|"$3}')"     # 仓库所在的移动硬盘名（现取，不写死）
+if grep -r -l -a -E "$(whoami)$VOL|$(scutil --get LocalHostName)" "$PKG" 2>/dev/null | head -5 | grep .; then
   echo "上面这些文件里有本机路径或用户名，没打包"; exit 1; fi
 
 echo "== 压缩"

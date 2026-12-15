@@ -193,6 +193,9 @@ def detector(src_code=None, name='face_detect', env='XIUFU_FACE_DETECTOR', mode=
         return facedet.command(mode)
     src_code = src_code or SWIFT
     h = hashlib.sha256(src_code.encode()).hexdigest()[:12]
+    pre = os.path.abspath(os.path.join(os.path.dirname(sys.executable), '..', '..', '..', 'helpers', f'{name}_{h}'))
+    if os.path.isfile(pre) and os.access(pre, os.X_OK):
+        return pre          # 分发版：App 包里已经编好（app/分发.sh，最低 macOS 15），对方的 Mac 不用装 Xcode 命令行工具
     exe = os.path.join(CACHE, f'{name}_{h}')
     if os.path.exists(exe):
         st = os.stat(exe)

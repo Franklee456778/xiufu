@@ -1,0 +1,33 @@
+视频修复工具 Mac 完整版 · 第三方软件和模型
+==========================================
+
+全部可以商用（代码许可和模型/权重许可分开查过）。
+
+程序里带的（视频修复工具.app/Contents/Resources）
+- Python 3.14（python-build-standalone）：PSF License
+- 引擎依赖 numpy、opencv-python、scipy、fastapi、uvicorn、httpx、mcp 等：BSD / MIT / Apache-2.0
+- FFmpeg 9.1 和 FFprobe（bin/ffmpeg、bin/ffprobe）：GPL-3.0（含 libx264、libx265 等，GPL 2.0 以上）
+  编译者：Martin Riedl，https://ffmpeg.martin-riedl.de（苹果芯片静态版，程序有他的苹果签名）
+  源码：FFmpeg 9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz；编译脚本和各个库的版本 https://git.martin-riedl.de/ffmpeg/build-script
+  本工具只是把它当独立程序调用，不和它链接
+- 找脸、眼睛检测的小程序（helpers/）：本工具自己的代码，调用 macOS 自带的 Vision
+
+SAM 2 环境（环境/choir_sam2 → 装到 ~/.cache/choir_sam2）
+- Python 3.11（python-build-standalone）：PSF License
+- PyTorch 2.14.0、torchvision 0.29.0：BSD-3
+- SAM 2 代码（Meta，提交 2b90b9f）：Apache-2.0
+- SAM 2.1 模型 大（hiera_large）/ 中（hiera_base_plus）/ 小（hiera_small）：Apache-2.0
+- hydra-core、omegaconf、iopath、opencv-python-headless、pillow 等：MIT / BSD / Apache-2.0 / HPND
+
+转深度环境（环境/xiufu_depth → 装到 ~/.cache/xiufu_depth；模型到 ~/.cache/huggingface/hub）
+- Python 3.12（python-build-standalone）：PSF License
+- PyTorch 2.15.0、torchvision 0.29.2：BSD-3
+- transformers、huggingface_hub、safetensors、tokenizers：Apache-2.0
+- Depth-Anything-V2-Small（depth-anything/Depth-Anything-V2-Small-hf）：Apache-2.0
+  软件里锁死只用 Small；Base / Large / Giant 是非商用许可（CC-BY-NC），不用
+
+不带、要自己装的
+- Fusion Studio（绿幕抠像用）：Blackmagic Design 的商业软件
+
+不用的
+- 没有用 insightface、任何「仅限研究 / 非商用」的模型

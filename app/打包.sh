@@ -6,8 +6,10 @@ set -e
 set -o pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
-swift build -c release 2>&1 | { grep -Ev "^\[|^Building|^Compiling|^Write" || true; }
-BIN="$(swift build -c release --show-bin-path)/XiufuApp"
+# 程序里不留本机源码路径（报错信息里的文件名只到 app/ 下面）
+SWFLAGS=(-Xswiftc -file-prefix-map -Xswiftc "$ROOT/=")
+swift build -c release "${SWFLAGS[@]}" 2>&1 | { grep -Ev "^\[|^Building|^Compiling|^Write" || true; }
+BIN="$(swift build -c release "${SWFLAGS[@]}" --show-bin-path)/XiufuApp"
 [ -x "$BIN" ] || { echo "编译失败"; exit 1; }
 APP="${1:-$ROOT/视频修复工具.app}"; BID="${2:-com.peter.xiufu}"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

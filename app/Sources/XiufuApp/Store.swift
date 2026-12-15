@@ -61,6 +61,8 @@ final class AppStore {
     var mediaChecking = false
     var mediaNote = ""                   // 片源说明：直接播原片 / 为什么改用代理
     private var checks: [String: MediaCheck] = [:]
+    private var mediaRecheck = false            // 上次核对原片时引擎连不上：下次 reload（含重连后）再核一次
+    private var mediaRetries = 0
     var jobs: [String: JobInfo] = [:]
     var status = ""
     var alert: String?
@@ -398,7 +400,7 @@ final class AppStore {
             dir = d; data = pd; selBox = pd.导出框.first?.编号; selBlock = nil; frame = 0; proxy = nil; mediaNote = ""; playingOriginal = false
             justExported = nil; justExportedPaths = nil; justUpscaled = nil; justRendered = nil; samples = nil; layer = .orig; selPatch = 0; untrustedOps = []
             preview = nil; playingPreview = false; outlines = [:]; masks = [:]; lastStroke = nil; lastRegionStroke = nil; regionRange = nil
-            pickingKeyColor = false; keyPreviewImage = nil
+            pickingKeyColor = false; keyPreviewImage = nil; mediaRecheck = false; mediaRetries = 0
             bitrate = pd.导出设置?["码率"] ?? "80M"
             recent.removeAll { $0 == d }; recent.insert(d, at: 0); recent = Array(recent.prefix(20))
             UserDefaults.standard.set(recent, forKey: "recent")
@@ -467,7 +469,7 @@ final class AppStore {
             if pd.box(selBox) == nil { selBox = pd.导出框.first?.编号 }
             if pd.block(selBlock) == nil { selBlock = nil }
             if !patches.indices.contains(selPatch) { selPatch = max(0, patches.count - 1) }
-            if audioChanged { await loadMedia() }
+            if audioChanged || mediaRecheck { await loadMedia() }
             // 几项刷新互不依赖（open() 里本来就是一起取的）：一起发，改完一下界面等最慢那一项，而不是四项加起来
             async let p1: () = refreshPlan()
             async let p2: () = refreshUpscalePlan()
@@ -533,8 +535,22 @@ final class AppStore {
             mediaChecking = false
             if let dk = diskKey, let c = chk { MediaCheckCache.set(dk, c) }
         }
-        checks[key] = chk
         guard dir == d else { return }
+        mediaRecheck = chk!.engineDown == true
+        if mediaRecheck {                       // 没核对成：不记结果、不自动做代理（原片多半能直接播），等引擎连上再核
+            mediaNote = chk!.reason; status = chk!.reason
+            mediaRetries += 1
+            if mediaRetries <= 20 {             // 重连事件之外再每 3 秒自己试一次，最多 1 分钟
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self, self.mediaRecheck, self.dir == d else { return }
+                    await self.loadMedia()
+                }
+            }
+            return
+        }
+        mediaRetries = 0
+        checks[key] = chk
         mediaNote = chk!.reason
         if let off = chk!.offset {
             do {

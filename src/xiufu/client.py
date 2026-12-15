@@ -3,7 +3,7 @@ import json, os, signal, subprocess, sys, time
 
 import httpx
 
-from . import API, CODE_HASH, __version__
+from . import API, CODE_HASH, __version__, _calc_code_hash
 
 STATE_DIR = os.path.expanduser('~/Library/Application Support/视频修复工具')
 STATE_FILE = os.path.join(STATE_DIR, 'engine.json')
@@ -110,7 +110,13 @@ class Client:
 
     def _connect(self):
         st = _state(); h = st and _alive(st)
-        if h and (h['version'] != __version__ or h.get('api') != API or h.get('code_hash') != CODE_HASH or not st.get('token')):
+        if h and st.get('token') and h.get('code_hash') and h.get('code_hash') == _calc_code_hash():
+            # 引擎跑的就是硬盘上现在的代码：不管这个进程自己是不是旧的，都不许杀它。
+            # 以前拿进程启动时记下的 CODE_HASH / 版本号比：改过代码后，开着没重启的 MCP 进程（Claude 桌面版等）每连一次就把新引擎杀掉重启，
+            # 和 App 来回抢（v0.7.4 实测：画面核对帧号时引擎正好不在 → 显示「没有代理」）
+            if h.get('api') != API:
+                raise EngineError(f'这个 MCP 进程是旧代码（接口 {API}），引擎已是新版（接口 {h.get("api")}）：重开 Claude 或重连 xiufu 连接器')
+        elif h and (h['version'] != __version__ or h.get('api') != API or h.get('code_hash') != CODE_HASH or not st.get('token')):
             if h['jobs_running']:
                 raise EngineError(f'引擎版本 {h["version"]} 和这边 {__version__} 不同，但它还有任务在跑，等跑完再重启')
             stop_engine(); h = None

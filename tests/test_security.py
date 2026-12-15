@@ -169,6 +169,28 @@ def test_client_auto_reloads_rotated_token(monkeypatch):
     assert cl.get('/health')['tok'] == 'tok_new'
 
 
+def test_stale_mcp_process_does_not_kill_current_engine(monkeypatch):
+    """开着没重启的旧 MCP 进程（启动时记的 CODE_HASH / 版本号是旧的）：引擎跑的是硬盘上现在的代码，就直接用，不杀它重启；
+    引擎比硬盘旧才重启（v0.7.4：旧 MCP 进程和 App 来回杀引擎，画面核对帧号失败显示「没有代理」）。"""
+    from xiufu import API, client, _calc_code_hash
+    disk = _calc_code_hash()
+    killed = []
+    monkeypatch.setattr(client, 'stop_engine', lambda: killed.append(1))
+    monkeypatch.setattr(client, 'start_engine', lambda: {'port': 47821, 'token': 'tok', 'pid': 1})
+    monkeypatch.setattr(client, '_state', lambda: {'port': 47821, 'token': 'tok', 'pid': 1})
+    monkeypatch.setattr(client, 'CODE_HASH', 'old_hash'); monkeypatch.setattr(client, '__version__', '0.0.1')
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': '9.9.9', 'api': API, 'code_hash': disk, 'jobs_running': []})
+    client.Client('Claude', autostart=False)
+    assert killed == []
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': '9.9.9', 'api': API + 1, 'code_hash': disk, 'jobs_running': []})
+    with pytest.raises(client.EngineError, match='重开 Claude'):
+        client.Client('Claude', autostart=False)
+    assert killed == []
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': '0.0.0', 'api': API, 'code_hash': 'engine_old', 'jobs_running': []})
+    client.Client('Claude', autostart=True)                     # 引擎比硬盘旧：照旧重启
+    assert killed == [1]
+
+
 def test_experimental_op_hash_trust_and_invalidation(proj, monkeypatch):
     P, tmp_path = proj
     monkeypatch.setenv('XIUFU_TRUST_FILE', str(tmp_path / 'trusted_ops.json'))

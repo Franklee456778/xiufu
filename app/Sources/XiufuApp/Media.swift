@@ -9,6 +9,7 @@ import CoreGraphics
 struct MediaCheck: Codable {
     var offset: Int?          // 引擎第 n 帧 = 系统时间轴上第 n + offset 帧；nil = 不能直接播原片
     var reason: String
+    var engineDown: Bool? = nil   // 引擎一帧都没给（连不上 / 正在重启）：没核对成，不是「对不上」；不记、连上后重核
 }
 
 /// 核对过的原片记在本机（按 路径 + 大小 + 修改时间）：同一个文件下次打开不用再核对帧号（要解十几帧，1–3 秒）
@@ -122,10 +123,11 @@ enum Media {
         }
         guard N >= 6 else { return MediaCheck(offset: 0, reason: "片子太短，不核对") }
         let fd = frameTime(1, num, den)
-        var zeroGood = false
+        var zeroGood = false, engineAnswered = false
         for k in [N / 2, N / 4, 3 * N / 4].map({ min(max(2, $0), N - 3) }) {
-            guard let (w, h, f, th) = await blocks(Array(k - 2...k + 2)),
-                  let av = await lumaBlocks(asset, track: vt, at: CMTimeAdd(tr.start, frameTime(k, num, den)), frameDur: fd, w: w, h: h, f: f)
+            guard let (w, h, f, th) = await blocks(Array(k - 2...k + 2)) else { continue }
+            engineAnswered = true
+            guard let av = await lumaBlocks(asset, track: vt, at: CMTimeAdd(tr.start, frameTime(k, num, den)), frameDur: fd, w: w, h: h, f: f)
             else { continue }
             let scores = th.compactMap { j, y -> (Int, Float)? in y.count == av.count ? (j, mad(av, y)) : nil }.sorted { $0.1 < $1.1 }
             guard scores.count >= 2 else { continue }
@@ -137,6 +139,7 @@ enum Media {
             }
         }
         if zeroGood { return MediaCheck(offset: 0, reason: "直接播原片（画面几乎不动，按帧号对齐）") }
+        if !engineAnswered { return MediaCheck(offset: nil, reason: "引擎暂时连不上，没核对成帧号；连上后自动重新核对", engineDown: true) }
         return MediaCheck(offset: nil, reason: "原片画面和引擎解出的对不上，改用代理")
     }
 }

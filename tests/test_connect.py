@@ -60,3 +60,22 @@ def test_gemini_cursor_and_all(home):
     assert cj['mcpServers']['xiufu']['command'] == entry and cj['mcpServers']['xiufu']['env']['XIUFU_SOURCE'] == 'Cursor'
     p1 = connect.plan(entry)
     assert set(p1['摘要']['已连简称']) >= {'Claude', 'Codex', 'Gemini', 'Cursor'}
+
+
+def test_remove_everywhere(home):
+    """卸载：各处的 xiufu 去掉，别的设置和别的 MCP 服务原样留着；没连过的地方不动。"""
+    h, entry = home
+    (h / '.claude.json').write_text(json.dumps({'mcpServers': {'别的': {'command': 'x'}}, 'theme': 'dark'}))
+    (h / '.codex').mkdir(); ct = h / '.codex' / 'config.toml'
+    ct.write_text('model = "x"\n\n[plugins."a"]\nenabled = true\n')
+    for t in ('claude', 'codex', 'claude_desktop'): connect.apply(t, entry)
+    cd = connect.claude_desktop_config()
+    assert json.loads(open(cd, encoding='utf-8').read())['mcpServers']['xiufu']
+    out = connect.remove()
+    assert set(out) == {'Claude Code', 'Codex', 'Claude Desktop'}
+    d = json.loads((h / '.claude.json').read_text())
+    assert 'xiufu' not in d['mcpServers'] and d['mcpServers']['别的'] and d['theme'] == 'dark'
+    t = ct.read_text()
+    assert '[mcp_servers.xiufu]' not in t and 'model = "x"' in t and '[plugins."a"]' in t and 'enabled = true' in t
+    assert 'xiufu' not in json.loads(open(cd, encoding='utf-8').read())['mcpServers']
+    assert connect.remove() == {}

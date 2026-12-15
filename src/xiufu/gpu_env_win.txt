@@ -1,0 +1,50 @@
+# Windows 显卡环境（gpuenv.py setup 用；SAM 2 手画遮罩跟踪 + 转深度共用，Python 3.12）。12-15 用 uv pip compile 按 Windows x64 解出来钉死。
+# torch / torchvision 不在这里：按显卡和驱动从 PyTorch 官方源装 CUDA 版（gpuenv.TORCH / TORCHVISION）。SAM 2 代码按提交号下源码，不 pip 装。
+# 全部可商用：torch/torchvision/numpy/networkx/sympy/jinja2/markupsafe/idna/colorama/antlr4/omegaconf/portalocker BSD，
+# transformers/tokenizers/safetensors/huggingface-hub/hf-xet/opencv-python-headless/packaging Apache-2.0，hydra-core/iopath/pydantic/typer/rich/
+# pygments(BSD)/anyio/h11/httpx/httpcore/shellingham/markdown-it-py/mdurl/pyyaml/regex(Apache)/annotated-*/typing-* MIT，pillow MIT-CMU，
+# tqdm MIT/MPL-2.0、certifi MPL-2.0（只调用不改），filelock Unlicense，mpmath BSD，setuptools MIT
+annotated-doc==0.0.7
+annotated-types==0.8.0
+antlr4-python3-runtime==4.9.3
+anyio==4.16.0
+certifi==2026.11.20
+colorama==0.4.6
+filelock==4.6.1
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore==1.0.9
+httpx==0.29.0
+huggingface-hub==1.9.0
+hydra-core==1.3.7
+idna==3.22
+iopath==0.1.10
+jinja2==3.1.6
+markdown-it-py==4.3.0
+markupsafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+numpy==2.4.4
+omegaconf==2.3.1
+opencv-python-headless==4.13.0.92
+packaging==26.4
+pillow==13.0.0
+portalocker==4.4.2
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.0
+pyyaml==6.0.5
+regex==2026.12.10
+rich==15.0.0
+safetensors==0.7.0
+setuptools==84.2.1
+shellingham==1.5.4
+sympy==1.14.0
+tokenizers==0.22.2
+tqdm==4.70.1
+transformers==5.7.0
+typer==0.29.3
+typing-extensions==4.16.0
+typing-inspection==0.4.5

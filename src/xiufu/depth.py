@@ -29,11 +29,19 @@ class DepthError(Exception): pass
 
 
 def home():
-    return os.environ.get('XIUFU_DEPTH') or os.path.expanduser('~/.cache/xiufu_depth')
+    if os.environ.get('XIUFU_DEPTH'): return os.environ['XIUFU_DEPTH']
+    if plat.IS_WIN:              # Windows：和 SAM 2 共用显卡环境（gpuenv.py）
+        from . import gpuenv
+        return gpuenv.home()
+    return os.path.expanduser('~/.cache/xiufu_depth')
 
 
 def hf_home():
-    return os.environ.get('HF_HUB_CACHE') or os.path.join(os.environ.get('HF_HOME') or os.path.expanduser('~/.cache/huggingface'), 'hub')
+    if os.environ.get('HF_HUB_CACHE'): return os.environ['HF_HUB_CACHE']
+    if plat.IS_WIN and not os.environ.get('HF_HOME'):      # Windows：模型也放进安装目录（卸载时一起删）
+        from . import gpuenv
+        return os.path.join(gpuenv.home(), 'huggingface', 'hub')
+    return os.path.join(os.environ.get('HF_HOME') or os.path.expanduser('~/.cache/huggingface'), 'hub')
 
 
 def model_dir():
@@ -56,12 +64,16 @@ def status():
 
 
 def setup(say=print):
-    """建深度环境（uv，先离线用缓存，不行再联网）并把锁定的模型快照拉到本机。"""
-    import shutil
-    uv = shutil.which('uv') or os.path.expanduser('~/.local/bin/' + plat.exe_name('uv'))
-    if not os.path.exists(uv):
-        raise DepthError('要 uv 建环境：' + ('PowerShell 运行 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"'
-                                         if plat.IS_WIN else '终端运行 curl -LsSf https://astral.sh/uv/install.sh | sh'))
+    """建深度环境（uv，先离线用缓存，不行再联网）并把锁定的模型快照拉到本机。Windows：装共用的显卡环境（gpuenv.setup）。"""
+    if plat.IS_WIN and not os.environ.get('XIUFU_DEPTH'):
+        from . import gpuenv
+        try: gpuenv.setup(say=say)
+        except gpuenv.GpuEnvError as e: raise DepthError(str(e))
+        st = status()
+        if not st['可用']: raise DepthError(st['问题'])
+        return st
+    uv = plat.find_uv()
+    if not uv: raise DepthError('要 uv 建环境：' + plat.uv_hint())
     venv = os.path.join(home(), 'venv'); py = plat.venv_python(venv)
     if not os.path.exists(py):
         say(f'建环境 {venv}（Python {PYTHON}）')

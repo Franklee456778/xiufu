@@ -15,6 +15,7 @@
   xiufu export 工程 --box 1 --platform H3|Flow|SD2.5 [--in N --out N] [--bitrate 80M]   导出生成素材
   xiufu depth setup|status                         深度环境（Depth-Anything-V2-Small，锁死；建在 ~/.cache/xiufu_depth）
   xiufu face-env setup|status                      Windows 找脸环境（MediaPipe；Mac 用系统自带 Vision，不用装）
+  xiufu gpu-env setup|status                       Windows 显卡环境（SAM 2 手画遮罩跟踪 + 转深度共用，按显卡装 CUDA 版 torch）
   xiufu upscale 工程 ['JSON设置'] [--plan]          提升画质素材（@视频1：人头模糊+深度 / 全帧深度 / 原片），--plan 只看不跑
   xiufu proxy 工程                                生成代理文件（给 Mac 程序播放）
   xiufu track 工程 --block 1 --frame 120 --point 1800,950   颜色块跟踪点（引擎逐帧跟，结果写成关键帧）
@@ -25,7 +26,7 @@
   xiufu serve                                     前台跑引擎服务（调试用）
   xiufu mcp                                       MCP stdio 服务（给 Claude Code / Codex 配置用）
 """
-import argparse, json, os, sys
+import argparse, json, os, subprocess, sys
 
 
 def _p(x):
@@ -42,14 +43,19 @@ def main(argv=None):
         from .mcp_server import main as m; return m()
     if c0 == 'connect':          # 连接 Claude Code / Codex（--show 只看要写什么）
         from .connect import main as m; return m(argv[1:])
-    if c0 == 'depth':            # 深度环境：不经引擎（setup 要装东西，可能几分钟）
-        from . import depth
+    if c0 in ('depth', 'face-env', 'gpu-env'):     # 装环境：不经引擎（setup 要装东西，可能很久）
+        from . import depth, facedet, gpuenv
+        mod = {'depth': depth, 'face-env': facedet, 'gpu-env': gpuenv}[c0]
         sub = argv[1] if len(argv) > 1 else 'status'
-        _p(depth.setup() if sub == 'setup' else depth.status()); return
-    if c0 == 'face-env':         # Windows 找脸环境：同上，不经引擎
-        from . import facedet
-        sub = argv[1] if len(argv) > 1 else 'status'
-        _p(facedet.setup() if sub == 'setup' else facedet.status()); return
+        try:
+            _p(mod.setup(say=lambda m: print(m, flush=True)) if sub == 'setup' else mod.status())
+        except (depth.DepthError, facedet.FaceEnvError, gpuenv.GpuEnvError) as e:
+            print(f'没装好：{e}', file=sys.stderr); sys.exit(1)
+        except subprocess.CalledProcessError as e:
+            print(f'没装好：{" ".join(map(str, e.cmd[:3]))} … 出错（返回 {e.returncode}）；检查网络后再运行一次', file=sys.stderr); sys.exit(1)
+        except OSError as e:          # 断网、下载中断、磁盘满
+            print(f'没装好：{e}；检查网络和磁盘空间后再运行一次（下好的不会重下）', file=sys.stderr); sys.exit(1)
+        return
     from .client import Client, EngineError, _alive, _state, start_engine, stop_engine
     if c0 == 'engine':
         redact = lambda d: {k: ('***' if k == 'token' else v) for k, v in d.items()} if isinstance(d, dict) else d

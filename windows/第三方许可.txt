@@ -1,0 +1,28 @@
+视频修复工具 Windows 版 · 第三方软件和模型
+==========================================
+
+下面这些都在安装时由「安装.bat」从各自的官方地址下载到 %LOCALAPPDATA%\视频修复工具，安装包里不带。
+全部可以商用（代码许可和模型/权重许可分开查过）。
+
+工具
+- uv 0.11.8（Astral）：MIT / Apache-2.0。https://github.com/astral-sh/uv
+- FFmpeg 9.1 essentials（gyan.dev 编译版）：GPL-3.0（含 libx264、libx265）。https://www.gyan.dev/ffmpeg/builds/
+  本工具只是调用 ffmpeg 程序，不和它链接；它的源码见 https://ffmpeg.org 和 gyan.dev 上的说明
+- Python 3.14 / 3.12（python-build-standalone，uv 下载）：PSF License
+
+引擎依赖（版本见 app\uv.lock）
+- numpy、opencv-python、fastapi、uvicorn、httpx、mcp、psutil 等：BSD / MIT / Apache-2.0
+
+找脸环境（face\，版本见 app\src\xiufu\face_env.txt）
+- mediapipe 1.4.0（Google）：Apache-2.0
+- 模型 BlazeFace 全距离、Face Landmarker（Google）：Apache-2.0
+- 其余依赖：BSD / MIT / Apache-2.0 / MPL-2.0（只调用不改）
+
+显卡环境（gpu\，版本见 app\src\xiufu\gpu_env_win.txt）
+- PyTorch 2.14.1、torchvision 0.29.1（CUDA 版，PyTorch 官方源）：BSD-3。CUDA 运行库随 torch 一起，按 NVIDIA 的再分发条款
+- SAM 2 代码（Meta，提交 2b90b9f）和 SAM 2.1 模型（大 / 中 / 小）：Apache-2.0
+- Depth-Anything-V2-Small：Apache-2.0（软件里锁死只用 Small；Base / Large / Giant 是非商用许可，不用）
+- transformers、huggingface_hub、hydra-core 等：Apache-2.0 / MIT / BSD
+
+不用的
+- 没有用 insightface、任何「仅限研究 / 非商用」的模型

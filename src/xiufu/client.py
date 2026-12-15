@@ -46,7 +46,7 @@ def start_engine():
     env = {**os.environ, 'PYTHONUTF8': '1'} if plat.IS_WIN else None
     with os.fdopen(fd, 'a', encoding='utf-8') as log:
         plat.detached_popen([sys.executable, '-m', 'xiufu.server'], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)
-    for _ in range(150):
+    for _ in range(600 if plat.IS_WIN else 150):     # Windows 第一次开时杀毒软件要扫一遍新文件，最多等 60 秒
         time.sleep(0.1)
         st = _state()
         if st and st.get('token') and _alive(st): return st

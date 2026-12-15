@@ -1,5 +1,5 @@
-# Windows 上检出也一律用 LF（GitHub Actions 的 Windows 机器默认会改成 CRLF）
 * text=auto eol=lf
+*.bat text eol=crlf
 *.icns binary
 *.png binary
 *.tflite binary

@@ -131,3 +131,38 @@ def test_mediapipe_detector_runs(tmp_path, mode, extra):
 @pytest.mark.skipif(not WIN, reason='Windows 上的代理文件名')
 def test_windows_proxy_name():
     assert proxy.FILE.endswith('代理.mp4')
+
+
+@pytest.mark.parametrize('info,want', [
+    (None, 'cpu'),
+    ({'显卡': 'RTX 5090', '算力': 12.0, '驱动CUDA': 13.1}, 'cu130'),
+    ({'显卡': 'RTX 4090', '算力': 8.9, '驱动CUDA': 13.0}, 'cu130'),
+    ({'显卡': 'RTX 4070', '算力': 8.9, '驱动CUDA': 12.8}, 'cu126'),
+    ({'显卡': 'GTX 1080', '算力': 6.1, '驱动CUDA': 13.0}, 'cu126'),
+    ({'显卡': 'GTX 680', '算力': 3.0, '驱动CUDA': 11.0}, 'cpu'),
+    ({'显卡': 'RTX 5070', '算力': 12.0, '驱动CUDA': 12.8}, '要更新显卡驱动'),
+    ({'显卡': 'RTX 3060', '算力': 8.6, '驱动CUDA': 12.4}, '驱动太旧'),
+])
+def test_gpu_torch_variant(monkeypatch, info, want):
+    """按显卡和驱动挑 torch：RTX 50 系只有 CUDA 13 的版本认得；驱动不够新的说清楚怎么办。"""
+    from xiufu import gpuenv
+    if info is None: monkeypatch.setattr(gpuenv, 'gpu_info', lambda: None)
+    if want.startswith('cu') or want == 'cpu':
+        assert gpuenv.torch_variant(info)[0] == want
+    else:
+        with pytest.raises(gpuenv.GpuEnvError, match=want):
+            gpuenv.torch_variant(info)
+
+
+def test_windows_gpu_env_shared(monkeypatch, tmp_path):
+    """Windows：SAM 2、转深度都指到同一个显卡环境，深度模型也在里面；没装时提示运行 xiufu gpu-env setup。"""
+    from xiufu import depth, gpuenv, sam
+    monkeypatch.setattr(plat, 'IS_WIN', True)
+    for k in ('XIUFU_SAM2', 'XIUFU_DEPTH', 'XIUFU_GPU', 'HF_HUB_CACHE', 'HF_HOME', 'XIUFU_SAM2_PYTHON'): monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    g = os.path.join(str(tmp_path), '视频修复工具', 'gpu')
+    assert gpuenv.home() == sam.sam_home() == depth.home() == g
+    assert depth.hf_home() == os.path.join(g, 'huggingface', 'hub')
+    st = gpuenv.status()
+    assert not st['可用'] and 'gpu-env setup' in st['问题']
+    assert 'gpu-env setup' in sam.status()['问题']

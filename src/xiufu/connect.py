@@ -48,10 +48,24 @@ def gemini_cli():
     return None
 
 
-def claude_desktop_config():
+def _win_msix_claude():
+    """微软商店 / MSIX 装的 Claude Desktop 把 %APPDATA% 重定向到自己的包目录里。返回那个包目录（没有 = None）。"""
+    import glob
+    pk = glob.glob(os.path.join(os.environ.get('LOCALAPPDATA') or _home('~/AppData/Local'), 'Packages', 'Claude_*'))
+    return sorted(pk)[0] if pk else None
+
+
+def claude_desktop_configs():
+    """Claude Desktop 可能读的配置文件（第一个是主的）。Windows：MSIX 版的包目录里那份 + 普通安装版的 %APPDATA% 那份。"""
     if plat.IS_WIN:
-        return os.path.join(os.environ.get('APPDATA') or _home('~/AppData/Roaming'), 'Claude', 'claude_desktop_config.json')
-    return _home('~/Library/Application Support/Claude/claude_desktop_config.json')
+        normal = os.path.join(os.environ.get('APPDATA') or _home('~/AppData/Roaming'), 'Claude', 'claude_desktop_config.json')
+        msix = _win_msix_claude()
+        return ([os.path.join(msix, 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json')] if msix else []) + [normal]
+    return [_home('~/Library/Application Support/Claude/claude_desktop_config.json')]
+
+
+def claude_desktop_config():
+    return claude_desktop_configs()[0]
 
 
 def _app_installed(mac_app, win_dir):
@@ -72,7 +86,7 @@ def json_snippet(entry=ENTRY, source='Claude', with_type=False):
 
 def _read_json_server(path):
     try:
-        with open(path, encoding='utf-8') as f:
+        with open(path, encoding='utf-8-sig') as f:
             return json.load(f).get('mcpServers', {}).get('xiufu')
     except (OSError, ValueError, AttributeError):
         return None
@@ -82,7 +96,7 @@ def _write_json_server(path, server_cfg):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     d = {}
     if os.path.exists(path):
-        txt = open(path, encoding='utf-8').read().strip()
+        txt = open(path, encoding='utf-8-sig').read().strip()     # utf-8-sig：Windows 记事本存的带 BOM
         if txt:
             try:
                 d = json.loads(txt)
@@ -174,7 +188,7 @@ def plan(entry=ENTRY):
         '标识': 'claude_desktop',
         '简称': 'Claude桌面',
         '已连好': bool(cdcur and cdcur.get('command') == entry),
-        '已安装': bool(os.path.exists(cd_j) or _app_installed('/Applications/Claude.app', ('AnthropicClaude',))),
+        '已安装': bool(os.path.exists(cd_j) or _app_installed('/Applications/Claude.app', ('AnthropicClaude',)) or (plat.IS_WIN and _win_msix_claude())),
         '配置文件': cd_j,
         '做法': f'写入 {cd_j}：mcpServers.xiufu = {json.dumps(want_cd, ensure_ascii=False)}（先备份）',
         '手动步骤': f'1) 打开 Claude Desktop → Settings → Developer → Edit Config（{cd_j}）\n2) 在 "mcpServers" 中加入：\n   "xiufu": {json.dumps(want_cd, ensure_ascii=False)}\n3) 重启 Claude Desktop 即可。',
@@ -248,13 +262,57 @@ def apply(target, entry=ENTRY):
         b = _write_json_server(cj, json_snippet(entry, 'Cursor', with_type=False))
         return {'Cursor': f'已写进 {cj}' + (f'（备份 {b}）' if b else '')}
     if target == 'claude_desktop':
-        cdj = claude_desktop_config()
-        b = _write_json_server(cdj, json_snippet(entry, 'ClaudeDesktop', with_type=False))
-        return {'Claude Desktop': f'已写进 {cdj}' + (f'（备份 {b}）' if b else '')}
+        done = []
+        for i, cdj in enumerate(claude_desktop_configs()):     # Windows 两份都写（不知道装的是哪种版本时最稳）
+            if i and not plat.IS_WIN: break
+            b = _write_json_server(cdj, json_snippet(entry, 'ClaudeDesktop', with_type=False))
+            done.append(f'已写进 {cdj}' + (f'（备份 {b}）' if b else ''))
+        return {'Claude Desktop': '；'.join(done)}
     raise ValueError(f'target 只能是 claude / codex / gemini / cursor / claude_desktop / all，不是 {target!r}')
 
 
+def _remove_json_server(path):
+    if not os.path.exists(path): return None
+    try:
+        d = json.loads(open(path, encoding='utf-8-sig').read() or '{}')
+    except ValueError:
+        return f'{path} 不是有效的 JSON，没动它'
+    ms = d.get('mcpServers') if isinstance(d, dict) else None
+    if not isinstance(ms, dict) or 'xiufu' not in ms: return None
+    b = _backup(path)
+    del ms['xiufu']
+    with open(path + '.tmp-xiufu', 'w', encoding='utf-8') as f: json.dump(d, f, ensure_ascii=False, indent=2)
+    os.replace(path + '.tmp-xiufu', path)
+    return f'已从 {path} 去掉（备份 {b}）'
+
+
+def remove():
+    """卸载用：把各处的 xiufu 连接去掉（先备份；别的设置不动）。返回做了什么。"""
+    out = {}
+    cli = claude_cli()
+    if cli:
+        r = subprocess.run([cli, 'mcp', 'remove', '--scope', 'user', 'xiufu'], capture_output=True, text=True)
+        if r.returncode == 0: out['Claude Code'] = '已用 claude mcp remove 去掉'
+    for name, path in (('Claude Code', _home('~/.claude.json')), ('Gemini CLI', _home('~/.gemini/settings.json')),
+                       ('Cursor', _home('~/.cursor/mcp.json')), *[('Claude Desktop', p) for p in claude_desktop_configs()]):
+        r = _remove_json_server(path)
+        if r: out[name] = (out[name] + '；' if name in out else '') + r
+    ct = _home('~/.codex/config.toml')
+    if os.path.exists(ct):
+        txt = open(ct, encoding='utf-8').read()
+        if '[mcp_servers.xiufu]' in txt:
+            b = _backup(ct)
+            txt = re.sub(r'\[mcp_servers\.xiufu\]\n(?:(?!\[).*\n?)*', '', txt)
+            with open(ct + '.tmp-xiufu', 'w', encoding='utf-8') as f: f.write(txt)
+            os.replace(ct + '.tmp-xiufu', ct)
+            out['Codex'] = f'已从 {ct} 去掉（备份 {b}）'
+    return out
+
+
 def main(argv):
+    if '--remove' in argv:
+        print(json.dumps(remove(), ensure_ascii=False))
+        return
     show = '--show' in argv
     ts = [a for a in argv if not a.startswith('--')] or ['all']
     if show:

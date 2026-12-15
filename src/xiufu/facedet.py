@@ -10,7 +10,7 @@ Mac 照旧用系统自带的 Vision（face.py 的 Swift 小程序），结果逐
 子进程跑 detectors/mp_face.py（不导入 xiufu）。`xiufu face-env setup` 一条命令建好（uv 建环境 + 下载两个模型并核对 sha256）。
 环境放在 %LOCALAPPDATA%\\视频修复工具\\face（Mac 上 ~/.cache/xiufu_face，只给开发对比用）；环境变量 XIUFU_FACE 可改。
 """
-import hashlib, os, subprocess, sys, urllib.request
+import hashlib, os, shutil, subprocess, sys, urllib.request
 
 from . import plat
 
@@ -66,26 +66,25 @@ def status():
 
 def setup(say=print):
     """建找脸环境（uv，先离线用缓存，不行再联网）并下载两个模型，核对 sha256。"""
-    import shutil
-    uv = shutil.which('uv') or os.path.expanduser('~/.local/bin/' + plat.exe_name('uv'))
-    if not os.path.exists(uv):
-        raise FaceEnvError('要 uv 建环境：' + ('PowerShell 运行 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"'
-                                             if plat.IS_WIN else '终端运行 curl -LsSf https://astral.sh/uv/install.sh | sh'))
+    uv = plat.find_uv()
+    if not uv: raise FaceEnvError('要 uv 建环境：' + plat.uv_hint())
+    env = plat.uv_env()
     venv = os.path.join(home(), 'venv'); py = plat.venv_python(venv)
     if not os.path.exists(py):
         say(f'建环境 {venv}（Python {PYTHON}）')
-        subprocess.run([uv, 'venv', '-q', '--python', PYTHON, venv], check=True)
+        subprocess.run([uv, 'venv', '-q', '--python', PYTHON, venv], check=True, env=env)
     say('装依赖（face_env.txt，版本钉死）')
-    r = subprocess.run([uv, 'pip', 'install', '-q', '--offline', '--python', py, '-r', ENV_FILE], capture_output=True, text=True)
+    r = subprocess.run([uv, 'pip', 'install', '-q', '--offline', '--python', py, '-r', ENV_FILE], capture_output=True, text=True, env=env)
     if r.returncode:
         say('缓存里不全，联网装')
-        subprocess.run([uv, 'pip', 'install', '-q', '--python', py, '-r', ENV_FILE], check=True)
+        subprocess.run([uv, 'pip', 'install', '-q', '--python', py, '-r', ENV_FILE], check=True, env=env)
     os.makedirs(model_dir(), exist_ok=True)
     for name, (url, want) in MODELS.items():
         if _model_ok(name): continue
         say(f'下载模型 {name}')
         dst = os.path.join(model_dir(), name)
-        urllib.request.urlretrieve(url, dst + '.tmp')
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'xiufu-installer'}), timeout=60) as r, open(dst + '.tmp', 'wb') as f:
+            shutil.copyfileobj(r, f)
         got = _sha256(dst + '.tmp')
         if want and got != want:
             os.remove(dst + '.tmp')

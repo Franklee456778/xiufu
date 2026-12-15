@@ -56,6 +56,14 @@ def iou(a, b):
     return inter / ua if ua > 0 else 0.0
 
 
+def inside(b, k):
+    """b 的面积有多少落在 k 里。"""
+    x0, y0 = max(b[0], k[0]), max(b[1], k[1])
+    x1, y1 = min(b[0] + b[2], k[0] + k[2]), min(b[1] + b[3], k[1] + k[3])
+    a = b[2] * b[3]
+    return max(0.0, x1 - x0) * max(0.0, y1 - y0) / a if a > 0 else 0.0
+
+
 def nms(boxes):
     """和 Vision 程序同一套：IoU ≥ 0.42，或小框 78% 以上在大框里且大小差不到 1.65 倍，算同一张脸。"""
     kept = []
@@ -87,7 +95,7 @@ def yaw_of(ke):
 
 def detect_faces(det, rgb):
     H, W = rgb.shape[:2]
-    raw = []
+    raw, nfull = [], None
     for (x0, y0, w, h) in rois(W, H):
         crop = np.ascontiguousarray(rgb[y0:y0 + h, x0:x0 + w])
         res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
@@ -98,7 +106,11 @@ def detect_faces(det, rgb):
             if c < MIN_CONF or bw < 8 or bh < 8: continue
             kp = d.keypoints or []
             ke = ((kp[4].x + kp[5].x) / 2 - kp[2].x) * w / bw if len(kp) >= 6 else 0.0    # 关键点是这一块里的 0–1 坐标
-            raw.append([x0 + float(bb.origin_x), y0 + float(bb.origin_y), bw, bh, c, ke])
+            b = [x0 + float(bb.origin_x), y0 + float(bb.origin_y), bw, bh, c, ke]
+            # 和 Vision 程序一样：分块里的半张脸（框大半落在整幅找到的脸里）丢掉
+            if nfull is not None and any(inside(b, k) >= 0.78 for k in raw[:nfull]): continue
+            raw.append(b)
+        if nfull is None: nfull = len(raw)
     return [to_vision(b) for b in nms(raw)]
 
 

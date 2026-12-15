@@ -46,6 +46,27 @@ def exe_name(name):
     return name + '.exe' if IS_WIN else name
 
 
+# ---------- uv（建找脸、显卡、深度环境用） ----------
+def find_uv():
+    """PATH 里的 → ~/.local/bin（uv 官方安装脚本放的地方）→ 安装包放的 %LOCALAPPDATA%\\视频修复工具\\bin。找不到返回 None。"""
+    import shutil
+    for p in (shutil.which('uv'), os.path.expanduser('~/.local/bin/' + exe_name('uv')), os.path.join(state_dir(), 'bin', exe_name('uv'))):
+        if p and os.path.exists(p): return p
+    return None
+
+
+def uv_hint():
+    return ('重新运行安装包里的「安装.bat」（会装好 uv）' if IS_WIN
+            else '终端运行 curl -LsSf https://astral.sh/uv/install.sh | sh')
+
+
+def uv_env():
+    """Windows：uv 下载的 Python 和缓存都放进 %LOCALAPPDATA%\\视频修复工具（卸载时整个删掉就干净）；Mac 照旧（None = 继承）。"""
+    if not IS_WIN: return None
+    return {**os.environ, 'UV_PYTHON_INSTALL_DIR': os.path.join(state_dir(), 'python'), 'UV_CACHE_DIR': os.path.join(state_dir(), 'uv-cache'),
+            'UV_LINK_MODE': 'copy', 'PYTHONUTF8': '1'}
+
+
 # ---------- 文件锁 ----------
 _WIN_LOCK_AT = 1 << 20
 

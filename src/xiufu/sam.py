@@ -24,7 +24,11 @@ COLORS = [(255, 64, 64), (64, 200, 255), (255, 220, 0), (120, 255, 120), (255, 1
 
 
 def sam_home():
-    return os.environ.get('XIUFU_SAM2') or os.path.expanduser('~/.cache/choir_sam2')
+    if os.environ.get('XIUFU_SAM2'): return os.environ['XIUFU_SAM2']
+    if plat.IS_WIN:              # Windows：和转深度共用显卡环境（gpuenv.py，xiufu gpu-env setup 装）
+        from . import gpuenv
+        return gpuenv.home()
+    return os.path.expanduser('~/.cache/choir_sam2')
 
 
 MODELS = {'大': ('sam2.1_hiera_large.pt', 'configs/sam2.1/sam2.1_hiera_l.yaml'),
@@ -38,7 +42,8 @@ def status():
     have = {k: os.path.join(h, 'sam2', 'checkpoints', f) for k, (f, _) in MODELS.items() if os.path.exists(os.path.join(h, 'sam2', 'checkpoints', f))}
     ok = os.path.exists(py) and bool(have)
     return {'可用': ok, 'python': py, '模型': have,
-            '问题': None if ok else f'没有 SAM 2 环境（要 {py} 和 {os.path.join(h, "sam2", "checkpoints")} 里的模型；环境变量 XIUFU_SAM2 可指到别处）'}
+            '问题': None if ok else (f'没有 SAM 2 环境（要 {py} 和 {os.path.join(h, "sam2", "checkpoints")} 里的模型；'
+                                   + ('运行 xiufu gpu-env setup）' if plat.IS_WIN else '环境变量 XIUFU_SAM2 可指到别处）'))}
 
 
 def job_args(P, name, params, jid):

@@ -2,6 +2,8 @@
 
 - 检测：macOS 自带 Vision（VNDetectFaceRectanglesRequest，系统框架，没有许可问题）。ffmpeg 按工具同一套解码出 BGRA（长边 > 2048 先缩），
   管道喂给编好的 Swift 小程序逐帧找脸（帧号和工具一致）；结果每帧 [[x, y, 宽, 高, 置信度], ...]（原片像素、左上原点），存 缓存/人脸/检测_<任务>.json
+  整幅找一遍，宽 / 高 ≥ 640 时再分 2×2 块（重叠 16%）补远处小脸。12-15 修：Vision 分块的坐标在 macOS 27 上已是整幅的，以前又换算一次，
+  在画面上方复制出缩小的假脸框；现在逐帧投票判断坐标是哪种，并丢掉分块边界切出来的半张脸。Windows 用 MediaPipe（facedet.py），同一套规则
 - 连轨迹：按置信度从高到低，接到「最近一次出现在 12 帧内、中心距离（|dx|+|dy|）< 160（1080 高，按画面高缩放）」最近的那条，否则开新的一条；
   按第一次出现时的中心 x 从左到右编号 1、2、3…
 - 边缘半张脸：脸框宽 < 0.92 × 全脸宽（宽度不小于中位数那一半的中位数）算被裁，尺寸用全脸宽；贴着画面边的，中心按「内侧边 + 全脸宽一半」定
@@ -78,6 +80,13 @@ func iou(_ a: [Double], _ b: [Double]) -> Double {
     return ua > 0 ? inter / ua : 0
 }
 
+func inside(_ b: [Double], _ k: [Double]) -> Double {     // b 的面积有多少落在 k 里
+    let x0 = max(b[0], k[0]), y0 = max(b[1], k[1])
+    let x1 = min(b[0] + b[2], k[0] + k[2]), y1 = min(b[1] + b[3], k[1] + k[3])
+    let a = b[2] * b[3]
+    return a > 0 ? max(0.0, x1 - x0) * max(0.0, y1 - y0) / a : 0
+}
+
 func nms(_ boxes: [[Double]]) -> [[Double]] {
     let sorted = boxes.sorted { $0[4] > $1[4] }
     var kept: [[Double]] = []
@@ -101,6 +110,12 @@ func nms(_ boxes: [[Double]]) -> [[Double]] {
 }
 
 let rois = makeROIs(w: W, h: H)
+var votesFull = 0, votesRoi = 0
+
+func toBox(_ n: CGRect, _ c: Float) -> [Double] {      // 归一化（原点左下）→ 像素框（原点左上）
+    let r = VNImageRectForNormalizedRect(n, W, H)
+    return [Double(r.minX), Double(H) - Double(r.maxY), Double(r.width), Double(r.height), Double(c)]
+}
 while true {
     var data = Data(capacity: size)
     while data.count < size {
@@ -120,22 +135,34 @@ while true {
     CVPixelBufferUnlockBaseAddress(buf, [])
     let handler = VNImageRequestHandler(cvPixelBuffer: buf, options: [:])
     var rawBoxes: [[Double]] = []
+    var full: [[Double]] = []
+    var tiles: [(CGRect, VNFaceObservation)] = []
     for roi in rois {
         let req = VNDetectFaceRectanglesRequest()
         req.regionOfInterest = roi
         try handler.perform([req])
         for o in (req.results ?? []) {
             if o.confidence < 0.35 { continue }
-            let r = VNImageRectForNormalizedRectUsingRegionOfInterest(o.boundingBox, W, H, roi)
-            let bx = Double(r.minX)
-            let by = Double(H) - Double(r.maxY)
-            let bw = Double(r.width)
-            let bh = Double(r.height)
-            if bw >= 8 && bh >= 8 {
-                rawBoxes.append([bx, by, bw, bh, Double(o.confidence)])
-            }
+            if roi == rois[0] { full.append(toBox(o.boundingBox, o.confidence)) } else { tiles.append((roi, o)) }
         }
     }
+    // 分块的坐标：macOS 27 实测 Vision 给的已经是整幅画面的（再按分块换算一次会在画面上方复制出约 0.58 倍的假脸框，12-15 修）；
+    // 文档写的是按分块。两种都可能，所以拿分块结果和整幅结果对：哪种解读和整幅的框重合得多就用哪种（攒着票，默认整幅）
+    for (roi, o) in tiles {
+        let asFull = toBox(o.boundingBox, o.confidence)
+        let asRoi = toBox(VNNormalizedRectForImageRect(VNImageRectForNormalizedRectUsingRegionOfInterest(o.boundingBox, W, H, roi), W, H), o.confidence)
+        let f = full.contains { iou($0, asFull) >= 0.5 }, r = full.contains { iou($0, asRoi) >= 0.5 }
+        if f && !r { votesFull += 1 } else if r && !f { votesRoi += 1 }
+    }
+    for (roi, o) in tiles {
+        let b = votesRoi > votesFull
+            ? toBox(VNNormalizedRectForImageRect(VNImageRectForNormalizedRectUsingRegionOfInterest(o.boundingBox, W, H, roi), W, H), o.confidence)
+            : toBox(o.boundingBox, o.confidence)
+        // 分块只为补整幅漏掉的（远处小）脸：脸被分块边界切开时分块只看到半张脸，框大半落在整幅找到的脸里 → 丢掉
+        if full.contains(where: { inside(b, $0) >= 0.78 }) { continue }
+        rawBoxes.append(b)
+    }
+    rawBoxes = (full + rawBoxes).filter { $0[2] >= 8 && $0[3] >= 8 }
     let boxes = nms(rawBoxes)
     output.write(try JSONSerialization.data(withJSONObject: boxes))
     output.write("\n".data(using: .utf8)!)

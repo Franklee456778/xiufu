@@ -1,30 +1,41 @@
-视频修复工具 Mac 完整版 · 第三方软件和模型
-==========================================
+视频修复工具 Mac 版 · 第三方软件和模型
+======================================
 
-全部可以商用（代码许可和模型/权重许可分开查过）。
+全部可以商用（代码许可和模型/权重许可分开查过，2026-12-15 复核）。
+许可全文在「许可证」文件夹：GPL-3.0.txt、Apache-2.0.txt。各个 Python 库自己的许可文件在它的 *.dist-info 文件夹里，原样保留。
 
 程序里带的（视频修复工具.app/Contents/Resources）
 - Python 3.14（python-build-standalone）：PSF License
-- 引擎依赖 numpy、opencv-python、scipy、fastapi、uvicorn、httpx、mcp 等：BSD / MIT / Apache-2.0
-- FFmpeg 9.1 和 FFprobe（bin/ffmpeg、bin/ffprobe）：GPL-3.0（含 libx264、libx265 等，GPL 2.0 以上）
+  其中静态编进去的 OpenSSL 3.x：Apache-2.0；Tcl/Tk：BSD 式许可。不带 GNU readline（用 macOS 自带的 libedit）
+- 引擎依赖：numpy、scipy（BSD-3；scipy 自带的 OpenBLAS 是 BSD-3，libgfortran 是 GPL 加 GCC 运行库例外）、
+  fastapi、uvicorn、httpx、mcp、pydantic 等（MIT / BSD / Apache-2.0）
+- opencv-python 5.0.0.93：OpenCV 本身 Apache-2.0。
+  注意：它的苹果芯片安装包自带一套 FFmpeg 7.1.1 动态库（cv2/.dylibs，Homebrew 的 ffmpeg 7.1.1_3 编译，带 --enable-gpl，
+  含 libx264、libx265、xvid 等），这套库按 GPLv3 授权。本工具不用 OpenCV 读写视频（视频都交给下面的 ffmpeg 程序），但这些库在包里。
+  源码：OpenCV 打包脚本 https://github.com/opencv/opencv-python（版本 5.0.0.93）；
+        FFmpeg 7.1.1 https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz；编译配置见 Homebrew 的 ffmpeg 配方 https://github.com/Homebrew/homebrew-core
+- FFmpeg 9.1 和 FFprobe（bin/ffmpeg、bin/ffprobe）：GPLv3（含 libx264、libx265、OpenH264 等，静态编入）
   编译者：Martin Riedl，https://ffmpeg.martin-riedl.de（苹果芯片静态版，程序有他的苹果签名）
-  源码：FFmpeg 9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz；编译脚本和各个库的版本 https://git.martin-riedl.de/ffmpeg/build-script
+  源码：FFmpeg 9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz；编译脚本 https://git.martin-riedl.de/ffmpeg/build-script
   本工具只是把它当独立程序调用，不和它链接
+  OpenH264 的专利说明：思科（Cisco）只为它自己发布的 OpenH264 程序付 H.264 专利费，静态编进别的程序里的不在内
 - 找脸、眼睛检测的小程序（helpers/）：本工具自己的代码，调用 macOS 自带的 Vision
 
 SAM 2 环境（环境/choir_sam2 → 装到 ~/.cache/choir_sam2）
-- Python 3.11（python-build-standalone）：PSF License
+- Python 3.11（python-build-standalone）：PSF License（同上，带 OpenSSL、Tcl/Tk）
 - PyTorch 2.14.0、torchvision 0.29.0：BSD-3
-- SAM 2 代码（Meta，提交 2b90b9f）：Apache-2.0
+- SAM 2 代码（Meta，提交 2b90b9f）：Apache-2.0；其中 cc_torch 部分 BSD-3（sam2/LICENSE_cctorch）
 - SAM 2.1 模型 大（hiera_large）/ 中（hiera_base_plus）/ 小（hiera_small）：Apache-2.0
-- hydra-core、omegaconf、iopath、opencv-python-headless、pillow 等：MIT / BSD / Apache-2.0 / HPND
+- hydra-core、omegaconf、iopath、pillow 等：MIT / BSD / Apache-2.0 / HPND
+- opencv-python-headless 5.0.0.93：同上面 opencv 的说明（自带 GPL 编译的 FFmpeg 7.1.1 库）
 
 转深度环境（环境/xiufu_depth → 装到 ~/.cache/xiufu_depth；模型到 ~/.cache/huggingface/hub）
-- Python 3.12（python-build-standalone）：PSF License
+- Python 3.12（python-build-standalone）：PSF License（同上）
 - PyTorch 2.15.0、torchvision 0.29.2：BSD-3
 - transformers、huggingface_hub、safetensors、tokenizers：Apache-2.0
+- opencv-python-headless 4.13.0.92：同上面 opencv 的说明
 - Depth-Anything-V2-Small（depth-anything/Depth-Anything-V2-Small-hf）：Apache-2.0
-  软件里锁死只用 Small；Base / Large / Giant 是非商用许可（CC-BY-NC），不用
+  软件里锁死只用 Small；Base / Large 是非商用许可（CC-BY-NC-4.0），不用
 
 不带、要自己装的
 - Fusion Studio（绿幕抠像用）：Blackmagic Design 的商业软件

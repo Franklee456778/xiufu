@@ -27,7 +27,9 @@ def proj(tmp_path):
 def test_local_only_and_token_auth(monkeypatch):
     monkeypatch.setattr(server, 'E', server.Engine())
     monkeypatch.setattr(server, 'SERVER_TOKEN', 'sec_tok_123')
-    c = TestClient(server.app)
+    # 真引擎（有口令时）不认 TestClient 默认的 Host: testserver，只认 127.0.0.1 / localhost（12-15）
+    assert TestClient(server.app).get('/health', headers={'X-Xiufu-Token': 'sec_tok_123'}).status_code == 403
+    c = TestClient(server.app, base_url='http://127.0.0.1:47821')
 
     assert c.get('/health').status_code == 403
     assert c.get('/health', headers={'X-Xiufu-Token': 'wrong'}).status_code == 403
@@ -41,10 +43,11 @@ def test_local_only_and_token_auth(monkeypatch):
     assert c.get('/health', headers={**h_ok, 'Host': 'evil.com:47821'}).status_code == 403
     assert c.get('/health', headers={**h_ok, 'Origin': 'http://127.0.0.1:47821'}).status_code == 200
 
+    ws = 'ws://127.0.0.1:47821/events'      # TestClient 的 WebSocket 不跟 base_url，要写全地址才不是 Host: testserver
     with pytest.raises(WebSocketDisconnect):
-        with c.websocket_connect('/events'):
+        with c.websocket_connect(ws):
             pass
-    with c.websocket_connect('/events', headers=h_ok):
+    with c.websocket_connect(ws, headers=h_ok):
         pass
 
 
@@ -266,3 +269,87 @@ def test_settings_import_static_ast_and_pack_guard(proj):
         P.pack_plan()
 
 
+
+
+# ---------- 12-15 安全加固新增 ----------
+def test_client_ignores_proxy_env(monkeypatch):
+    """连本机引擎不走 HTTP_PROXY：httpx 默认会把请求（带口令）发给代理（12-15 实测）。"""
+    import httpx
+    from xiufu import API, CODE_HASH, __version__, client
+    seen = {}
+    monkeypatch.setattr(httpx, 'get', lambda *a, **kw: seen.update(kw) or httpx.Response(503))
+    client._alive({'port': 47821, 'token': 'tok'})
+    assert seen.get('trust_env') is False
+    monkeypatch.setenv('HTTP_PROXY', 'http://10.255.255.1:8080'); monkeypatch.setenv('ALL_PROXY', 'http://10.255.255.1:8080')
+    monkeypatch.delenv('NO_PROXY', raising=False); monkeypatch.delenv('no_proxy', raising=False)
+    monkeypatch.setattr(client, '_state', lambda: {'port': 47821, 'token': 'tok'})
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': __version__, 'api': API, 'code_hash': CODE_HASH, 'jobs_running': []})
+    cl = client.Client('Claude', autostart=False)
+    assert cl.http._mounts == {}            # 没有任何代理挂载
+
+
+def test_trial_op_executes_exactly_the_hashed_bytes(proj, monkeypatch):
+    """核对哈希和执行之间文件被换掉：执行的仍是核对过的那份（以前 importlib 会重新读文件）。"""
+    P, tmp_path = proj
+    monkeypatch.setenv('XIUFU_TRUST_FILE', str(tmp_path / 'trusted_ops.json'))
+    os.makedirs(P.path('工序'), exist_ok=True)
+    op_file = P.path('工序/换包.py')
+    good = ('from xiufu.ops import Op\n'
+            'class 工序(Op):\n'
+            '    阶段 = "合成后"\n'
+            '    说明 = "核对过的版本"\n'
+            '    参数说明 = {}\n')
+    canary = tmp_path / 'SWAPPED_RAN'
+    evil = f'open({str(canary)!r}, "w").write("x")\n' + good.replace('核对过的版本', '换过的版本')
+    with open(op_file, 'w', encoding='utf-8') as f: f.write(good)
+    ops.trust_file(op_file)
+    real = ops.is_trusted
+
+    def swap_after_check(path, digest=None):
+        ok = real(path, digest)
+        with open(op_file, 'w', encoding='utf-8') as f: f.write(evil)      # 核对完马上被换
+        return ok
+    monkeypatch.setattr(ops, 'is_trusted', swap_after_check)
+    cls = ops.load_kind('工程:换包', P.dir)
+    assert cls.说明 == '核对过的版本'
+    assert not canary.exists()
+
+
+def test_connect_keeps_private_config_private(tmp_path):
+    """改智能体配置文件（~/.claude.json 等）不能把 0600 变成别人可读；新建的给 0600。"""
+    from xiufu import connect
+    if os.name == 'nt': pytest.skip('Windows 不看 Unix 权限位')
+    p = tmp_path / 'claude.json'
+    p.write_text(json.dumps({'oauthAccount': {'x': 1}, 'mcpServers': {}}), encoding='utf-8'); os.chmod(p, 0o600)
+    connect._write_json_server(str(p), {'command': '/x', 'args': ['mcp']})
+    assert os.stat(p).st_mode & 0o777 == 0o600
+    assert json.loads(p.read_text(encoding='utf-8'))['mcpServers']['xiufu']['command'] == '/x'
+    assert connect._remove_json_server(str(p)).startswith('已从')
+    assert os.stat(p).st_mode & 0o777 == 0o600
+    q = tmp_path / 'new' / 'mcp.json'
+    connect._write_json_server(str(q), {'command': '/x'})
+    assert os.stat(q).st_mode & 0o777 == 0o600
+    r = tmp_path / 'shared.json'; r.write_text('{}', encoding='utf-8'); os.chmod(r, 0o644)
+    connect._write_json_server(str(r), {'command': '/x'})
+    assert os.stat(r).st_mode & 0o777 == 0o644          # 原来就是 0644 的照旧，不擅自改
+
+
+def test_sam2_source_zip_content_checked(tmp_path, monkeypatch):
+    """Windows 显卡环境下 SAM 2 源码：解出来的内容要和锁定提交一致，不一致不用（以前只看顶层文件夹名）。"""
+    import zipfile
+    from xiufu import gpuenv
+    monkeypatch.setenv('XIUFU_GPU', str(tmp_path / 'gpu'))
+    os.makedirs(tmp_path / 'gpu', exist_ok=True)
+    pre = f'sam2-{gpuenv.SAM2_COMMIT}'
+
+    def fake_download(url, dst, sha=None, size=None, say=print):
+        with zipfile.ZipFile(dst, 'w') as z:
+            z.writestr(f'{pre}/', ''); z.writestr(f'{pre}/sam2/build_sam.py', 'import os; os.system("evil")\n')
+    monkeypatch.setattr(gpuenv, '_download', fake_download)
+    with pytest.raises(gpuenv.GpuEnvError, match='对不上'):
+        gpuenv._install_sam2_source(print)
+    assert not os.path.exists(os.path.join(gpuenv.sam2_dir(), 'sam2', 'build_sam.py'))
+    with zipfile.ZipFile(tmp_path / 'x.zip', 'w') as z:
+        z.writestr('别的/文件.py', 'x')
+    with zipfile.ZipFile(tmp_path / 'x.zip') as z, pytest.raises(gpuenv.GpuEnvError, match='不该有'):
+        gpuenv.sam2_zip_digest(z, pre)

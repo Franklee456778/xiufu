@@ -21,6 +21,9 @@ TORCH_INDEX = 'https://download.pytorch.org/whl/'
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_env_win.txt')
 SAM2_COMMIT = '2b90b9f5ceec907a1c18123530e92e794ad901a4'        # Mac 上 ~/.cache/choir_sam2/sam2 用的同一个提交（2024-12-15）
 SAM2_ZIP = f'https://github.com/facebookresearch/sam2/archive/{SAM2_COMMIT}.zip'
+# 源码包内容指纹：包里每个文件（按路径排序）「路径\0sha256\n」连起来再算 sha256。GitHub 每次现打的 zip 压缩字节不保证一样，
+# 所以不核对 zip 本身，核对解出来的内容。值是用 Mac 上这个提交的 git 仓库算的（569 个文件，含 4 个软链接，软链接的内容 = 指向的路径）
+SAM2_CONTENT_SHA256 = '609420a828723815ffe856dbff43fb654515375ead2d32202a74d55a4eb3a7af'
 _CKPT = 'https://dl.fbaipublicfiles.com/segment_anything_2/092824/'
 # SAM 2.1 模型：名字（sam.MODELS 的键）→ (文件, sha256, 字节数)；sha256 是 Mac 上正在用的那几个文件量的
 SAM2_MODELS = {
@@ -154,6 +157,17 @@ def _site_packages(py):
     return out.stdout.strip()
 
 
+def sam2_zip_digest(zf, prefix):
+    """源码包内容指纹（见 SAM2_CONTENT_SHA256）。目录项不算；所有文件都要在 prefix/ 下面。"""
+    rows = []
+    for info in zf.infolist():
+        if info.is_dir(): continue
+        if not info.filename.startswith(prefix + '/'): raise GpuEnvError(f'SAM 2 源码包里有不该有的文件：{info.filename}')
+        rows.append((info.filename[len(prefix) + 1:], hashlib.sha256(zf.read(info)).hexdigest()))
+    rows.sort()
+    return hashlib.sha256(''.join(f'{p}\0{h}\n' for p, h in rows).encode()).hexdigest()
+
+
 def _install_sam2_source(say):
     mark = os.path.join(sam2_dir(), 'COMMIT')
     if os.path.exists(os.path.join(sam2_dir(), 'sam2', 'build_sam.py')) and os.path.exists(mark) and \
@@ -166,6 +180,9 @@ def _install_sam2_source(say):
     with zipfile.ZipFile(z) as zf:
         top = {n.split('/', 1)[0] for n in zf.namelist()}
         if top != {f'sam2-{SAM2_COMMIT}'}: raise GpuEnvError(f'SAM 2 源码包内容不对（{sorted(top)[:3]}）')
+        if sam2_zip_digest(zf, f'sam2-{SAM2_COMMIT}') != SAM2_CONTENT_SHA256:      # 下载被篡改 / 不是这个提交：不用
+            zf.close(); os.remove(z)
+            raise GpuEnvError('SAM 2 源码包和锁定的提交内容对不上（下载被改过或不完整），没用它；再运行一次安装会重新下载')
         zf.extractall(tmp)
     src = os.path.join(tmp, f'sam2-{SAM2_COMMIT}')
     if not os.path.exists(os.path.join(src, 'sam2', 'build_sam.py')): raise GpuEnvError('SAM 2 源码包里没有 sam2/build_sam.py')

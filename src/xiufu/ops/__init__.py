@@ -182,11 +182,15 @@ def load_kind(kind, proj_dir=None):
     f = code_file(kind, proj_dir) if proj_dir else None
     if not f: raise OpError(f'没有这种工序：{kind}（自带的有 {list(KINDS)}；试验工序写「工程:名」，代码放 工程/工序/名.py）')
     if not os.path.exists(f): raise OpError(f'试验工序的代码不存在：{f}')
-    h = sha256(f)
+    # 文件只读一次：核对哈希和执行用同一份字节。以前核对完再让 importlib 重新读文件，
+    # 中间被换了内容（工程在共享盘上、同步软件正在写）就会执行没核对过的代码（12-15）
+    with open(f, 'rb') as fh: src = fh.read()
+    h = hashlib.sha256(src).hexdigest()
     if not is_trusted(f, h):
         raise OpError(f'试验工序「{kind}」脚本尚未确认信任（sha256: {h}）：请先核查 {f} 代码，在界面点「信任脚本」或确认哈希后调 op_trust')
     spec = importlib.util.spec_from_file_location('xiufu_试验工序_' + hashlib.sha1(f.encode()).hexdigest()[:8], f)
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    m = importlib.util.module_from_spec(spec)
+    exec(compile(src, f, 'exec'), m.__dict__)
     cls = getattr(m, '工序', None)
     if not (isinstance(cls, type) and issubclass(cls, Op)):
         raise OpError(f'{f} 里要有一个继承 xiufu.ops.Op 的类，叫「工序」')

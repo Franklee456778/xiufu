@@ -22,6 +22,7 @@ final class EngineClient: @unchecked Sendable {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 120
         c.timeoutIntervalForResource = 3600
+        c.connectionProxyDictionary = [:]   // 只连本机引擎：不走系统代理（请求里带口令）
         return URLSession(configuration: c)
     }()
 

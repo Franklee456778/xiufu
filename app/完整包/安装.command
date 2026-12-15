@@ -66,7 +66,8 @@ ok "深度模型：~/.cache/huggingface/hub"
 say "写固定入口（智能体都连它；程序挪位置、升级以后不用重连）"
 ENG="$APP/Contents/Resources/engine/xiufu"
 mkdir -p "$(dirname "$ENTRY")"
-printf '#!/bin/sh\n# 视频修复工具的固定入口（程序启动时自动写；指向程序包里的引擎）\nexec "%s" "$@"\n' "$ENG" > "$ENTRY"
+Q="'$(printf '%s' "$ENG" | sed "s/'/'\\\\''/g")'"     # 单引号包路径（和程序自己写的一样）：路径里有 $( ) 也不会被当命令
+printf '#!/bin/sh\n# 视频修复工具的固定入口（程序启动时自动写；指向程序包里的引擎）\nexec %s "$@"\n' "$Q" > "$ENTRY"
 chmod 755 "$ENTRY"
 ok "$ENTRY"
 

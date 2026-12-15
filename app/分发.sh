@@ -67,6 +67,10 @@ if [ -n "$FFMPEG_DIR" ]; then
   "$APP/Contents/Resources/bin/ffmpeg" -hide_banner -encoders | grep -q ' libx265 ' || { echo "这个 ffmpeg 没有 libx265"; exit 1; }
 fi
 
+# 许可文本随程序走（12-15）：包里有 GPLv3 的程序和库（静态版 ffmpeg；opencv 轮子自带的 ffmpeg 库也是 GPL 编译的），
+# 也有 Apache-2.0 的（SAM 2、Depth-Anything-V2-Small、transformers、OpenSSL 等），两份全文 + 第三方清单都要随包给
+L="$APP/Contents/Resources/许可证"; mkdir -p "$L"
+cp 完整包/许可证/GPL-3.0.txt 完整包/许可证/Apache-2.0.txt 完整包/第三方许可.txt "$L/"
 strip -S -x "$APP/Contents/MacOS/XiufuApp"          # 去掉调试符号（里面记着每个源文件在本机的位置）
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
 if [ "${NO_ZIP:-0}" = "1" ]; then echo "已生成 $APP（$(du -sh "$APP" | cut -f1)）"; exit 0; fi

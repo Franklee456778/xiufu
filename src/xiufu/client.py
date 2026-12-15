@@ -28,7 +28,7 @@ def _headers(st, source=None):
 
 def _alive(st):
     try:
-        r = httpx.get(f'http://127.0.0.1:{st["port"]}/health', headers=_headers(st), timeout=2)
+        r = httpx.get(f'http://127.0.0.1:{st["port"]}/health', headers=_headers(st), timeout=2, trust_env=False)
         return r.json() if r.status_code == 200 else None
     except Exception:
         return None
@@ -151,7 +151,10 @@ class Client:
         if self.http is not None:
             try: self.http.close()
             except Exception: pass
-        self.http = httpx.Client(base_url=self.base, headers=_headers(st, self.source), timeout=httpx.Timeout(60, read=1900))
+        # trust_env=False：不走系统 / 环境变量里的代理（HTTP_PROXY 等）。httpx 默认会走：设了代理又没设 NO_PROXY 的电脑上，
+        # 连本机引擎的请求（带口令、工程路径）会先发到代理服务器（12-15 实测）
+        self.http = httpx.Client(base_url=self.base, headers=_headers(st, self.source), timeout=httpx.Timeout(60, read=1900),
+                                 trust_env=False)
 
     def _r(self, resp):
         if resp.status_code >= 400:

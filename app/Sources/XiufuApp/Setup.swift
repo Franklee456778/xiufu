@@ -8,7 +8,9 @@ let entryPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathCom
 extension EngineClient {
     /// 每次启动写一遍（内容没变就不动）：exec 程序包里（或开发版）的引擎
     func installEntry() {
-        let body = "#!/bin/sh\n# 视频修复工具的固定入口（程序启动时自动写；指向程序包里的引擎）\nexec \"\(enginePath)\" \"$@\"\n"
+        // 路径用单引号包（里面的单引号转成 '\''）：程序放在名字带 $( ) 或反引号的文件夹里时，双引号会把它当命令执行
+        let quoted = "'" + enginePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let body = "#!/bin/sh\n# 视频修复工具的固定入口（程序启动时自动写；指向程序包里的引擎）\nexec \(quoted) \"$@\"\n"
         let fm = FileManager.default
         if (try? String(contentsOfFile: entryPath, encoding: .utf8)) == body { return }
         try? fm.createDirectory(atPath: (entryPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)

@@ -109,10 +109,7 @@ def _write_json_server(path, server_cfg):
     if not isinstance(ms, dict):
         raise RuntimeError(f'{path} 中的 mcpServers 字段不是对象，请按手动步骤检查。')
     ms['xiufu'] = server_cfg
-    tmp = path + '.tmp-xiufu'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _write_text(path, json.dumps(d, ensure_ascii=False, indent=2))
     return b
 
 
@@ -207,6 +204,19 @@ def plan(entry=ENTRY):
     return out
 
 
+def _write_text(path, text):
+    """原子地写配置文件，权限照原文件（~/.claude.json、Claude Desktop 的配置是 0600，里面有账号信息）；新建的给 0600。
+    以前用 open(tmp, 'w') 按默认 umask 建临时文件再换过去，0600 的配置会变成 0644，同一台 Mac 的其他用户也能读（12-15）。"""
+    mode = (os.stat(path).st_mode & 0o777) if os.path.exists(path) else 0o600
+    tmp = path + '.tmp-xiufu'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+    try: os.chmod(tmp, mode)      # 临时文件是上次中断留下的旧文件时，O_CREAT 的权限不生效
+    except OSError: pass
+    os.replace(tmp, path)
+
+
 def _backup(p):
     if os.path.exists(p):
         b = f'{p}.bak-xiufu-{datetime.datetime.now():%Y%m%d-%H%M%S}'
@@ -249,9 +259,7 @@ def apply(target, entry=ENTRY):
             txt = re.sub(r'\[mcp_servers\.xiufu\]\n(?:(?!\[).*\n?)*', blk, txt)
         else:
             txt = txt + ('' if not txt or txt.endswith('\n') else '\n') + ('\n' if txt else '') + blk
-        with open(ct + '.tmp-xiufu', 'w', encoding='utf-8') as f:
-            f.write(txt)
-        os.replace(ct + '.tmp-xiufu', ct)
+        _write_text(ct, txt)
         return {'Codex': f'已写进 {ct}' + (f'（备份 {b}）' if b else '')}
     if target == 'gemini':
         gj = _home('~/.gemini/settings.json')
@@ -281,8 +289,7 @@ def _remove_json_server(path):
     if not isinstance(ms, dict) or 'xiufu' not in ms: return None
     b = _backup(path)
     del ms['xiufu']
-    with open(path + '.tmp-xiufu', 'w', encoding='utf-8') as f: json.dump(d, f, ensure_ascii=False, indent=2)
-    os.replace(path + '.tmp-xiufu', path)
+    _write_text(path, json.dumps(d, ensure_ascii=False, indent=2))
     return f'已从 {path} 去掉（备份 {b}）'
 
 
@@ -303,8 +310,7 @@ def remove():
         if '[mcp_servers.xiufu]' in txt:
             b = _backup(ct)
             txt = re.sub(r'\[mcp_servers\.xiufu\]\n(?:(?!\[).*\n?)*', '', txt)
-            with open(ct + '.tmp-xiufu', 'w', encoding='utf-8') as f: f.write(txt)
-            os.replace(ct + '.tmp-xiufu', ct)
+            _write_text(ct, txt)
             out['Codex'] = f'已从 {ct} 去掉（备份 {b}）'
     return out
 

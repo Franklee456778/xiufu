@@ -454,12 +454,13 @@ class LocalOnly:
     @classmethod
     def _deny_reason(cls, h):
         host = h.get('host', '').rsplit(':', 1)[0]
-        if host not in cls.HOSTS or h.get('sec-fetch-site') == 'cross-site':
+        hosts = cls.HOSTS if SERVER_TOKEN is None else cls.HOSTS - {'testserver'}     # testserver 只给单元测试，真引擎不认
+        if host not in hosts or h.get('sec-fetch-site') == 'cross-site':
             return 'local only'
         origin = h.get('origin', '')
         if origin:
             oh = urllib.parse.urlsplit(origin).hostname or ''
-            if oh not in cls.HOSTS:
+            if oh not in hosts:
                 return 'local only'
         if SERVER_TOKEN is not None and not hmac.compare_digest(h.get('x-xiufu-token', ''), SERVER_TOKEN):
             return 'forbidden'

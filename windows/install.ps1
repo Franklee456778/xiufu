@@ -15,7 +15,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'          # 5.1 的下载进度条会让下载慢几十倍
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# 加上 TLS 1.2（5.1 默认可能没开），不覆盖系统已开的 TLS 1.3
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $env:PYTHONUTF8 = '1'
 
 $Pkg = Split-Path -Parent $PSScriptRoot

@@ -38,7 +38,7 @@ SRC="$HOME/.cache/choir_sam2/sam2"
 COMMIT=$(q "from xiufu import gpuenv; print(gpuenv.SAM2_COMMIT)")
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$COMMIT" ] || { echo "本机 SAM 2 源码不是 $COMMIT"; exit 1; }
 [ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ] || { echo "本机 SAM 2 源码改过"; exit 1; }
-rsync -a --exclude .git --exclude 'checkpoints/*.pt' --exclude __pycache__ "$SRC/" "$E/sam2/"
+rsync -a --exclude .git --exclude 'checkpoints/*.pt' --exclude __pycache__ --exclude /demo --exclude /notebooks "$SRC/" "$E/sam2/"     # 不带官方演示网页和教程（示例视频、照片、字体）：运行用不到，也省得为这些素材另查版权
 q "
 import hashlib, os, shutil
 from xiufu import gpuenv
@@ -72,6 +72,8 @@ find "$PKG/环境" -name '*.a' -delete
 echo "== 安装程序、说明"
 cp 完整包/安装.command "$PKG/安装.command"; chmod +x "$PKG/安装.command"
 cp 完整包/装机说明.md 完整包/第三方许可.txt "$PKG/"
+cp -R 完整包/许可证 "$PKG/许可证"                 # GPLv3、Apache-2.0 全文（第三方许可.txt 里说明哪些组件用哪份）
+for f in LICENSE LICENSE_cctorch; do [ -f "$E/sam2/$f" ] || { echo "SAM 2 源码里缺 $f"; exit 1; }; done
 
 echo "== 查隐私（包里不能有本机路径、用户名）"
 if grep -r -l -a -E "$(whoami)|$(scutil --get LocalHostName)" "$PKG" 2>/dev/null | head -5 | grep .; then

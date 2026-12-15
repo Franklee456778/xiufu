@@ -588,14 +588,19 @@ def engine_job(project: str, type: str, args: dict[str, Any] | None = None) -> d
     return _call(C().job, project, type, args or {})
 
 
-def _heartbeat_loop():
+def _heartbeat_loop(sleep=None):
+    """每 40 秒报一次「在线」，界面上显示哪些智能体连着。只在引擎开着时报，不替智能体开引擎：以前探一次就自动开，
+    App 退出时关掉的引擎不到一分钟又被开起来（12-15 改）。真要干活时（调工具）照旧自动开。"""
     import time
+    sleep = sleep or time.sleep
+    hb = None
     while True:
         try:
-            C().get('/mcp/ping')
+            if hb is None: hb = Client(SOURCE, autostart=False)
+            hb.get('/mcp/ping')
         except Exception:
-            pass
-        time.sleep(40)
+            hb = None
+        sleep(40)
 
 
 def main():

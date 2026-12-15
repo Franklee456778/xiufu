@@ -5,6 +5,23 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor static var store: AppStore?
     @MainActor static var pending: [URL] = []
+    @MainActor static var quitting = false
+
+    /// 关掉窗口 = 退出程序（只有一个窗口；以前关了窗口程序还挂在程序坞里，引擎也一直开着）
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// 退出时顺手关掉后台引擎（用户 12-15 定）；引擎有任务在跑就不关，让它跑完。最多等 8 秒，不让退出卡住
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            guard let s = AppDelegate.store, !AppDelegate.quitting else { return .terminateNow }
+            AppDelegate.quitting = true
+            var replied = false
+            func reply() { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
+            Task { @MainActor in _ = await s.engine.stopIfIdle(); reply() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { reply() }
+            return .terminateLater
+        }
+    }
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated {
             guard let s = AppDelegate.store else { AppDelegate.pending += urls; return }

@@ -79,3 +79,43 @@ def test_remove_everywhere(home):
     assert '[mcp_servers.xiufu]' not in t and 'model = "x"' in t and '[plugins."a"]' in t and 'enabled = true' in t
     assert 'xiufu' not in json.loads(open(cd, encoding='utf-8').read())['mcpServers']
     assert connect.remove() == {}
+
+
+def test_heartbeat_never_starts_engine(monkeypatch):
+    """MCP 每 40 秒的「在线」心跳不许开引擎（App 退出时关掉的引擎会被它又开起来）；引擎没开时安静跳过。"""
+    from xiufu import mcp_server
+    made = []
+
+    class FakeClient:
+        def __init__(self, source, autostart=True):
+            made.append(autostart)
+            raise mcp_server.EngineError('引擎没开')
+
+    class Stop(Exception):
+        pass
+
+    n = []
+    def sleep(_):
+        n.append(1)
+        if len(n) >= 3: raise Stop
+
+    monkeypatch.setattr(mcp_server, 'Client', FakeClient)
+    with pytest.raises(Stop):
+        mcp_server._heartbeat_loop(sleep)
+    assert made == [False, False, False]
+
+
+@pytest.mark.parametrize('exe, cmd, want', [
+    ('/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python',
+     '/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python -m xiufu.server', True),
+    ('/a/.venv/bin/python3', '/a/.venv/bin/python3 /a/.venv/bin/xiufu serve', True),
+    ('python.exe', r'C:\Users\A B\AppData\Local\视频修复工具\app\.venv\Scripts\python.exe -m xiufu.server', True),
+    ('xiufu.exe', r'C:\Users\A B\AppData\Local\视频修复工具\bin\xiufu.exe serve', True),
+    ('/bin/zsh', '/bin/zsh -c pgrep -f "xiufu.server"; ps | grep xiufu.server', False),     # 12-15：关引擎把终端也关了
+    ('/usr/bin/pgrep', 'pgrep -fl xiufu.server', False),
+    ('/a/.venv/bin/python3', '/a/.venv/bin/python3 /a/.venv/bin/xiufu mcp', False),
+    ('/a/.venv/bin/python3', '/a/.venv/bin/python3 -m pytest tests/test_server.py', False),
+])
+def test_is_server_process(exe, cmd, want):
+    from xiufu.client import is_server_process
+    assert is_server_process(exe, cmd) is want

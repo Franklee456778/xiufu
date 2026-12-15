@@ -1,5 +1,5 @@
 """连引擎服务的客户端（命令行、MCP 共用）。引擎没开就自动在后台开一个；版本对不上且没有任务在跑就自动重启它。"""
-import json, os, signal, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, time
 
 import httpx
 
@@ -61,6 +61,18 @@ def _running(pid):
         return False
 
 
+_SERVER_ARGS = re.compile(r'(?:^|\s)-m\s+xiufu\.server(?:\s|$)|(?:^|[\s/\\])xiufu(?:\.exe)?\s+serve(?:\s|$)')
+
+
+def is_server_process(exe, cmd):
+    """是不是引擎进程：程序本身得是 Python 或 xiufu，参数是 -m xiufu.server / xiufu serve。
+    以前只看命令行里有没有这几个字，终端里正好提到它的命令（pgrep、grep、脚本）也会被当成引擎关掉（12-15 实测）。"""
+    name = os.path.basename((exe or '').replace('\\', '/')).lower()
+    if not (name.startswith('python') or name.startswith('xiufu')): return False
+    if 'xiufu mcp' in cmd: return False
+    return bool(_SERVER_ARGS.search(cmd))
+
+
 def cleanup_orphan_servers(keep_pids=()):
     """清理本机所有旧的 / 脱管的 xiufu 后台引擎进程（释放它们占用的工程 .lock），不碰 xiufu mcp。"""
     keep = {os.getpid(), os.getppid(), *(int(p) for p in keep_pids if p)}
@@ -70,17 +82,20 @@ def cleanup_orphan_servers(keep_pids=()):
         pids.add(int(st['pid']))
     try:
         if plat.IS_WIN:
-            procs = plat.win_processes()
+            procs = plat.win_processes(with_exe=True)
         else:
-            procs = []
-            out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, timeout=3).stdout
-            for line in out.splitlines():
-                parts = line.strip().split(None, 1)
-                if len(parts) != 2 or not parts[0].isdigit(): continue
-                procs.append((int(parts[0]), parts[1]))
-        for pid, cmd in procs:
+            def ps(field):
+                out = subprocess.run(['ps', '-axo', f'pid=,{field}='], capture_output=True, text=True, timeout=3).stdout
+                d = {}
+                for line in out.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and parts[0].isdigit(): d[int(parts[0])] = parts[1]
+                return d
+            exes, cmds = ps('comm'), ps('command')      # comm = 程序文件的完整路径（路径里有空格也不拆开）
+            procs = [(pid, exes.get(pid, ''), cmd) for pid, cmd in cmds.items()]
+        for pid, exe, cmd in procs:
             if pid in keep: continue
-            if ('xiufu.server' in cmd or 'xiufu serve' in cmd or 'xiufu-serve' in cmd) and 'xiufu mcp' not in cmd:
+            if is_server_process(exe, cmd):
                 pids.add(pid)
     except Exception:
         pass

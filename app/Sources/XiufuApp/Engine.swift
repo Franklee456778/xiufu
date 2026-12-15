@@ -88,6 +88,15 @@ final class EngineClient: @unchecked Sendable {
     }
 
     /// 彻底关闭本机所有 xiufu 后台引擎进程（包括脱管孤儿进程），释放全部工程 .lock 锁。
+    /// 退出程序时用：引擎开着、而且没有任务在跑才关（有任务就留它在后台跑完）。返回关没关
+    func stopIfIdle() async -> Bool {
+        guard let st = readState(), let p = st["port"] as? Int,
+              let h = await health(p, st["token"] as? String ?? "") else { return false }
+        if let running = h["jobs_running"] as? [Any], !running.isEmpty { return false }
+        await stopAll()
+        return true
+    }
+
     func stopAll() async {
         let oldPid = (readState()?["pid"] as? Int32)
         _ = await runProcess(enginePath, ["engine", "stop"])

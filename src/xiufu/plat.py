@@ -151,12 +151,14 @@ def win_cmdline(pid):
         return ''
 
 
-def win_processes():
-    """[(进程号, 命令行), ...]：看得到的全部进程。"""
+def win_processes(with_exe=False):
+    """[(进程号, 命令行), ...]：看得到的全部进程；with_exe=True 时是 (进程号, 程序文件名, 命令行)。"""
     import psutil
     out = []
-    for p in psutil.process_iter(['pid', 'cmdline']):
-        try: out.append((p.info['pid'], ' '.join(p.info['cmdline'] or [])))
+    for p in psutil.process_iter(['pid', 'cmdline', 'name']):
+        try:
+            cmd = ' '.join(p.info['cmdline'] or [])
+            out.append((p.info['pid'], p.info['name'] or '', cmd) if with_exe else (p.info['pid'], cmd))
         except (psutil.Error, TypeError): pass
     return out
 

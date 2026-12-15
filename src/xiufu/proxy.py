@@ -13,6 +13,8 @@ from .media import audio_streams, video_start
 
 MAX_SIDE = 3840
 FILE, META = os.path.join('缓存', '代理.mp4' if plat.IS_WIN else '代理.mov'), os.path.join('缓存', '代理.json')
+# 网页界面用的代理（浏览器播不了 ProRes）：Windows 的代理本来就是 H.264 全 I 帧，直接用；Mac 另做一份，不动 Mac 程序用的 代理.mov
+WEB_FILE, WEB_META = (FILE, META) if plat.IS_WIN else (os.path.join('缓存', '代理_网页.mp4'), os.path.join('缓存', '代理_网页.json'))
 
 
 def size_for(W, H):
@@ -29,15 +31,15 @@ def signature(d):
             **({'矩阵': m} if m != 'bt709' else {})}      # 非 709 原片：按矩阵换算后的代理（10-20 起），旧代理重做
 
 
-def status(P):
+def status(P, web=False):
     d = P.data
-    meta_f, file = P.path(META), P.path(FILE)
+    meta_f, file = (P.path(WEB_META), P.path(WEB_FILE)) if web else (P.path(META), P.path(FILE))
     if not (os.path.exists(meta_f) and os.path.exists(file)): return {'状态': '没有'}
     with open(meta_f, encoding='utf-8') as f: meta = json.load(f)
     return dict(meta, 状态='有' if meta.get('签名') == signature(d) else '过期', 文件=file)
 
 
-def job_args(P):
+def job_args(P, web=False):
     d = P.data; o = d['原片']
     au = None
     if d.get('音频'):
@@ -47,11 +49,12 @@ def job_args(P):
         au = {'文件': o['文件'], '起': video_start(o['文件'])}
     return {'原片': o['文件'], '宽': o['宽'], '高': o['高'], '帧数': o['帧数'], '帧率': o['帧率'],
             '视频起点': video_start(o['文件']), '音频': au, '签名': signature(d),
-            'out': P.path(FILE), 'meta': P.path(META)}
+            'out': P.path(WEB_FILE if web else FILE), 'meta': P.path(WEB_META if web else META), 'h264': bool(web or plat.IS_WIN)}
 
 
 def run(a, progress=None, say=print):
     PW, PH = size_for(a['宽'], a['高'])
+    h264 = a.get('h264', plat.IS_WIN)
     tmp = a['out'][:-4] + '.tmp' + a['out'][-4:]
     os.makedirs(os.path.dirname(a['out']), exist_ok=True)
     vf = 'setpts=PTS-STARTPTS'
@@ -67,8 +70,8 @@ def run(a, progress=None, say=print):
     cmd += ['-map', '0:v:0']
     if au:
         cmd += ['-map', '0:a:0' if au['文件'] == a['原片'] else '1:a:0',
-                '-af', f'atrim=start={au["起"]:.6f},asetpts=PTS-STARTPTS', *(['-c:a', 'aac', '-b:a', '256k'] if plat.IS_WIN else ['-c:a', 'pcm_s16le'])]
-    if plat.IS_WIN:
+                '-af', f'atrim=start={au["起"]:.6f},asetpts=PTS-STARTPTS', *(['-c:a', 'aac', '-b:a', '256k'] if h264 else ['-c:a', 'pcm_s16le'])]
+    if h264:
         venc, kind = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-g', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'], 'H.264 全 I 帧'
     else:
         venc, kind = ['-c:v', 'prores_videotoolbox', '-profile:v', 'proxy', '-pix_fmt', 'p210le'], 'ProRes 422 Proxy'

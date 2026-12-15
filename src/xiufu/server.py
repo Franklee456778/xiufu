@@ -9,17 +9,18 @@
 import argparse, asyncio, collections, datetime, glob, hmac, json, os, re, secrets, socket, subprocess, sys, threading, time, urllib.parse, uuid
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
+from fastapi import Request
+from fastapi.responses import FileResponse, RedirectResponse, Response
 
 from . import API, CODE_HASH, __version__, auto, depth, export, face, handmask, keying, naming, ops, plat, platforms, proxy, reference, review, sam, solve, track, upscale
 from .client import STATE_DIR, STATE_FILE
 from .frames import block_alpha_png, cfg_hash, frame_png, luma_blocks
 from .project import ConflictError, LockedError, Project, ProjectError
 from .settings_import import import_settings
-from . import tools
+from . import tools, webui
 from .tools import ffmpeg_status
 
-JOB_TYPES = ('measure', 'align', 'samples', 'full', 'export', 'proxy', 'track', 'auto', 'solve', 'asset', 'qc', 'pack', 'hand', 'preview', 'region_track', 'face', 'face_render', 'upscale', 'upscale_blur_track')
+JOB_TYPES = ('measure', 'align', 'samples', 'full', 'export', 'proxy', 'track', 'auto', 'solve', 'asset', 'qc', 'pack', 'hand', 'preview', 'region_track', 'face', 'face_render', 'upscale', 'upscale_blur_track', 'web')
 # 任务的参数说明（/help 给智能体看；MCP 的通用转发工具 engine_job 靠它，软件加了新任务旧窗口也能用）
 JOB_DOC = {
     'measure': '老办法测量第 patch 个补丁（起点、空间映射、难帧）。args: patch=0, auto_apply=True',
@@ -29,7 +30,8 @@ JOB_DOC = {
     'region_track': '「整段·跟着人动」的替换区修改跟踪（SAM 2）：第 帧 画的笔画当提示，往前往后逐帧跟，之后每一帧按跟出来的形状加减替换区（可撤销）。args: patch, item',
     'preview': '出预览：和出成片同一套合成，硬件 HEVC 快速编码到 工程/缓存/预览/（只留最新一条），给人在界面上整段播一遍看（人工审核）。args: 无',
     'export': '导出生成素材。args: box, platform=H3|Flow|Seedance2.5, in_frame, out_frame, bitrate',
-    'proxy': '生成播放用代理。args: 无',
+    'proxy': '生成播放用代理。args: web=true（网页界面用的 H.264 全 I 帧；Windows 的代理本来就是）',
+    'web': '网页界面用的预览片（H.264 全 I 帧，浏览器都能播、能逐帧）。args: what=预览',
     'track': '颜色块跟踪点。args: block, frame, point=[x, y]',
     'hand': '手画遮罩跟踪（SAM 2）：把颜色块 block 每个提示帧画的形状当提示，往后往前逐帧跟，结果登记成素材「手画N」，颜色块按它逐帧涂（可撤销）。args: block',
     'face': '人脸涂绿·找脸（逐帧找脸：Mac 用 Vision、Windows 用 MediaPipe → 连成每个人的轨迹 → 边上半张脸、进出画自动处理），结果写进工程「人脸」（每个人默认都涂，可撤销）。'
@@ -142,7 +144,11 @@ class Engine:
         jid = datetime.datetime.now().strftime('%m%d-%H%M%S-') + uuid.uuid4().hex[:4]
         d = P.data
         if type == 'proxy':
-            wargs = proxy.job_args(P)
+            wargs = proxy.job_args(P, web=bool(args.get('web')))
+        elif type == 'web':
+            pv = preview_info(P)['预览']
+            try: wargs = webui.web_job_args(P, args.get('what', '预览'), pv and pv['存在'] and pv['文件'])
+            except ValueError as e: raise ProjectError(str(e))
         elif type == 'track':
             try: wargs = track.job_args(P, args.get('block'), args.get('frame'), args.get('point'))
             except (ValueError, TypeError) as e: raise ProjectError(str(e))
@@ -452,7 +458,7 @@ class LocalOnly:
         self.inner = inner
 
     @classmethod
-    def _deny_reason(cls, h):
+    def _deny_reason(cls, h, path='', method='GET'):
         host = h.get('host', '').rsplit(':', 1)[0]
         hosts = cls.HOSTS if SERVER_TOKEN is None else cls.HOSTS - {'testserver'}     # testserver 只给单元测试，真引擎不认
         if host not in hosts or h.get('sec-fetch-site') == 'cross-site':
@@ -463,13 +469,15 @@ class LocalOnly:
             if oh not in hosts:
                 return 'local only'
         if SERVER_TOKEN is not None and not hmac.compare_digest(h.get('x-xiufu-token', ''), SERVER_TOKEN):
+            # 网页界面：网页文件和登录页不用口令；其余要带同源的登录凭证（见 webui.py）
+            if webui.public(path, method) or webui.cookie_ok(h, STATE_DIR): return None
             return 'forbidden'
         return None
 
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
             h = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in scope['headers']}
-            reason = self._deny_reason(h)
+            reason = self._deny_reason(h, scope.get('path', ''), scope.get('method', 'GET'))
             if reason:
                 if scope['type'] == 'websocket':
                     await send({'type': 'websocket.close', 'code': 1008})
@@ -895,6 +903,77 @@ def qc_get(dir: str, run: str, part: str = '总览', frames: str = '', region: s
 @app.get('/frame/luma')
 def frame_luma(dir: str, frames: str):
     return _guard(luma_blocks, E.open(dir), [int(x) for x in frames.split(',') if x])
+
+
+# ---------- 网页界面（webui.py） ----------
+
+@app.get('/ui')
+def ui_root():
+    return RedirectResponse('/ui/', status_code=307)
+
+
+@app.get('/ui/{rel:path}')
+def ui_static(rel: str, request: Request):
+    p = webui.static_path(rel)
+    if not p: raise HTTPException(404, '没有这个文件')
+    return FileResponse(p, media_type=webui.media_type(p), headers={
+        'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': webui.CSP.format(host=request.headers.get('host', '127.0.0.1'))})
+
+
+@app.post('/web/ticket')
+def web_ticket():
+    """启动器（带口令）要一个一次性进门码，30 秒内用 /web/login?code= 打开网页。"""
+    return {'code': webui.new_ticket(), '有效秒数': webui.TICKET_SEC}
+
+
+@app.get('/web/login')
+def web_login(code: str, request: Request):
+    if not webui.use_ticket(code): raise HTTPException(403, '进门码不对或过期了：请从图标重新打开')
+    r = RedirectResponse('/ui/', status_code=303)
+    r.set_cookie(webui.cookie_name(request.headers.get('host', '')), webui.secret(STATE_DIR),
+                 httponly=True, samesite='strict', path='/')
+    r.headers['Cache-Control'] = 'no-store'; r.headers['Referrer-Policy'] = 'no-referrer'
+    return r
+
+
+@app.get('/web/file')
+def web_file(dir: str, path: str):
+    """工程文件夹里的文件（视频支持拖动定位）。工程外的一律不给。"""
+    def f():
+        P = E.open(dir)
+        p = webui.inside(P.dir, path)
+        if not p or not os.path.isfile(p): raise ProjectError('只能取工程文件夹里的文件')
+        return p
+    p = _guard(f)
+    return FileResponse(p, media_type=webui.media_type(p), headers={'Cache-Control': 'no-cache'})
+
+
+@app.get('/web/media')
+def web_media(dir: str, what: str = '代理'):
+    """网页播放用的视频现在有没有：代理（proxy 任务 web=true 做）/ 预览（web 任务做）。"""
+    def f():
+        P = E.open(dir)
+        if what == '代理': st = proxy.status(P, web=True)
+        else:
+            pv = preview_info(P)['预览']
+            st = webui.preview_web_status(P, pv and pv['存在'] and pv['文件'])
+        if st.get('文件'): st['文件'] = os.path.relpath(st['文件'], P.dir)
+        return st
+    return _guard(f)
+
+
+@app.post('/web/pick')
+def web_pick(b: dict = Body(...)):
+    try: return {'路径': webui.pick(b.get('kind', 'video'), b.get('start') or '')}
+    except (ValueError, RuntimeError) as e: raise HTTPException(400, str(e))
+
+
+@app.post('/web/reveal')
+def web_reveal(b: dict = Body(...)):
+    try: webui.open_file(b['path']) if b.get('open') else webui.reveal(b['path'])
+    except (ValueError, KeyError, OSError) as e: raise HTTPException(400, str(e))
+    return {'ok': True}
 
 
 @app.websocket('/events')

@@ -107,6 +107,10 @@ def main(job_file):
         from .proxy import run
         emit('result', run(a, progress=progress, say=say))
         return
+    if t == 'web':         # 网页界面用的预览片（webui.py）
+        from .webui import transcode
+        emit('result', transcode(a, progress=progress, say=say))
+        return
     if t == 'qc':          # 审片（review.py）；成片接缝修整工程另外量原来的四项验收
         from . import qc, review
         r = {'视频': a['video']}

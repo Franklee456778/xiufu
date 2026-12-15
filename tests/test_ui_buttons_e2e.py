@@ -1,5 +1,5 @@
 """端到端自检：覆盖 XiufuApp 界面全部板块（打补丁、导出生成素材、转深度、多色抠像、连接智能体、撤销重做）每一个按钮触发的 HTTP 接口与命令。"""
-import subprocess, time
+import subprocess, sys, time
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -165,19 +165,26 @@ def test_every_ui_button_and_command_end_to_end(engine, tmp_path):
 
         # 6. 多色抠像全部按钮：环境状态、吸管取色、单帧棋盘格实时预览（绿幕/蓝幕/吸管自选色）、整条内置抠像任务
         ks = c.get('/keying/status')
-        assert ks.status_code == 200 and ks.json()['内置可用'] is True
-        pk = c.get('/keying/pick', params={'dir': pdir, 'n': 0, 'x': 10, 'y': 10})
-        assert pk.status_code == 200 and len(pk.json()['幕色']) == 3
-        rgb = pk.json()['幕色']
-        for scr in ('自动绿幕', '自动蓝幕', f'{rgb[0]},{rgb[1]},{rgb[2]}'):
-            pv = c.get('/keying/preview', params={'dir': pdir, 'n': 0, 'screen': scr, 'low': 0.05, 'high': 0.96, 'despill': 0.97})
-            assert pv.status_code == 200 and pv.headers['content-type'] == 'image/png'
+        if sys.platform == 'win32':     # Windows 版没有抠像（用户 12-15 定）：状态说不可用，吸管、预览、抠像任务都拦住并说明
+            assert ks.status_code == 200 and ks.json()['可用'] is False and 'Windows' in ks.json()['问题']
+            assert c.get('/keying/pick', params={'dir': pdir, 'n': 0, 'x': 10, 'y': 10}).status_code >= 400
+            kj = c.post('/job', json={'dir': pdir, 'type': 'asset', 'source': 'Peter',
+                                      'args': {'name': '测试抠像', 'params': {'种类': '抠像', '引擎': '内置', '幕色': '自动绿幕'}}})
+            assert kj.status_code >= 400 and 'Windows' in kj.text
+        else:
+            assert ks.status_code == 200 and ks.json()['内置可用'] is True
+            pk = c.get('/keying/pick', params={'dir': pdir, 'n': 0, 'x': 10, 'y': 10})
+            assert pk.status_code == 200 and len(pk.json()['幕色']) == 3
+            rgb = pk.json()['幕色']
+            for scr in ('自动绿幕', '自动蓝幕', f'{rgb[0]},{rgb[1]},{rgb[2]}'):
+                pv = c.get('/keying/preview', params={'dir': pdir, 'n': 0, 'screen': scr, 'low': 0.05, 'high': 0.96, 'despill': 0.97})
+                assert pv.status_code == 200 and pv.headers['content-type'] == 'image/png'
 
-        kj = c.post('/job', json={
-            'dir': pdir, 'type': 'asset', 'source': 'Peter',
-            'args': {'name': '测试抠像', 'params': {'种类': '抠像', '引擎': '内置', '幕色': '自动绿幕', '人物保护': False}}
-        }).json()
-        _wait_job(c, kj['id'])
+            kj = c.post('/job', json={
+                'dir': pdir, 'type': 'asset', 'source': 'Peter',
+                'args': {'name': '测试抠像', 'params': {'种类': '抠像', '引擎': '内置', '幕色': '自动绿幕', '人物保护': False}}
+            }).json()
+            _wait_job(c, kj['id'])
 
         # 7. 补丁与替换区编辑全部按钮：导入补丁 -> 一键求解 -> 光流平滑剪辑/叠化切换 -> 停用/启用 -> 改替换区笔刷/轮廓/即时帧合成/清空 -> 跟着人动笔画增删
         pi = _cmd(c, pdir, 'patch_import', {'files': ex_res['文件']})

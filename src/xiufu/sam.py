@@ -17,6 +17,7 @@ SAM 2.1（Meta，代码和权重都是 Apache-2.0，可商用）不装进软件�
 import json, os, subprocess, sys
 import numpy as np, cv2
 
+from . import plat
 from .compose import frames
 
 COLORS = [(255, 64, 64), (64, 200, 255), (255, 220, 0), (120, 255, 120), (255, 120, 255), (255, 160, 60)]
@@ -33,7 +34,7 @@ MODELS = {'大': ('sam2.1_hiera_large.pt', 'configs/sam2.1/sam2.1_hiera_l.yaml')
 
 def status():
     h = sam_home()
-    py = os.path.join(h, 'venv', 'bin', 'python')
+    py = os.environ.get('XIUFU_SAM2_PYTHON') or plat.venv_python(os.path.join(h, 'venv'))     # 前者测试用（Windows 上冒充 SAM 2 的 Python）
     have = {k: os.path.join(h, 'sam2', 'checkpoints', f) for k, (f, _) in MODELS.items() if os.path.exists(os.path.join(h, 'sam2', 'checkpoints', f))}
     ok = os.path.exists(py) and bool(have)
     return {'可用': ok, 'python': py, '模型': have,

@@ -167,7 +167,7 @@ def measure(a):
             W(f"{s['name']} 空间映射随时间变化（角点漂移 {drift:.1f}px），不能用一个固定变换")
     segs = [s for s in segs if s.get('M') is not None]
     if not segs:
-        json.dump(rep, open(f'{a.out}/report.json', 'w'), ensure_ascii=False, indent=1, default=str); raise RuntimeError('所有补丁段都没测出空间映射，见 report.json 的 warnings')
+        json.dump(rep, open(f'{a.out}/report.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=str); raise RuntimeError('所有补丁段都没测出空间映射，见 report.json 的 warnings')
 
     # 分析空间：补丁坐标（缩到长边≤640），原片裁到补丁覆盖范围并缩到约1.5倍分析密度
     bb = np.vstack([corners(s['M'], s['probe']['w'], s['probe']['h']) for s in segs])
@@ -370,7 +370,7 @@ def measure(a):
         pass
 
     rep['segments'] = [{k: v for k, v in s.items() if not k.startswith('_') and k != 'M'} | dict(M=s['M'].tolist()) for s in segs]
-    json.dump(rep, open(f'{a.out}/report.json', 'w'), ensure_ascii=False, indent=1, default=float)
+    json.dump(rep, open(f'{a.out}/report.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1, default=float)
     print(f"\n报告：{a.out}/report.json；证据图在同目录。警告 {len(rep['warnings'])} 条。")
 
 

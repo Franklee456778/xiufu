@@ -10,6 +10,9 @@ from xiufu import keying
 from xiufu.compose import 任务
 from xiufu.project import Project, ProjectError
 
+import sys
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Windows 版没有抠像功能（用户 12-15 定）；Windows 上拦住的测试见 test_windows.py')
+
 W, H, N = 160, 96, 6
 
 

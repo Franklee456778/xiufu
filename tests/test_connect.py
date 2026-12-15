@@ -9,6 +9,8 @@ from xiufu import connect
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))                 # Windows 上 ~ 是 USERPROFILE，不看 HOME
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'AppData' / 'Roaming')); monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'AppData' / 'Local'))
     monkeypatch.setattr(connect, 'claude_cli', lambda: None)
     entry = tmp_path / 'Library' / 'xiufu'; entry.parent.mkdir(parents=True); entry.write_text('#!/bin/sh\n')
     return tmp_path, str(entry)

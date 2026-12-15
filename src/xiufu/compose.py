@@ -23,6 +23,8 @@
 import functools, json, os, re, subprocess
 import numpy as np, cv2
 
+from . import plat
+
 CONV = 'scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=accurate_rnd+full_chroma_int'
 TAGS = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709']
 MATRIX = {'smpte170m': 'smpte170m', 'bt470bg': 'bt470', 'bt2020nc': 'bt2020', 'bt2020c': 'bt2020', 'smpte240m': 'smpte240m', 'fcc': 'fcc'}
@@ -577,7 +579,7 @@ def encoder(cfg, orig, ws, full, out, tc, fps='24'):
         venc = ['-c:v', 'ffv1', '-level', '3']
     elif enc == '预览':      # 给人整段播一遍看（不是交付）：硬件 HEVC 10 位。q95 对原片平均差 0.2、99.9% 1.0 色阶（q72 是 0.9 / 6.1，
         # 盖过 2 色阶的接缝；速度一样，第22镜 1080p 313 帧编码 0.8 秒），13 秒约 100M，只留最新一条
-        venc = ['-c:v', 'hevc_videotoolbox', '-profile:v', 'main10', '-pix_fmt', 'p010le', '-q:v', '95', '-tag:v', 'hvc1']
+        venc = plat.preview_venc()       # Windows 没有苹果硬件编码器：N 卡 NVENC，没有就 libx265 快档（plat.py）
     else:   # 交付：H.265 10 位（上级 CLAUDE.md「出片编码」）
         venc = ['-c:v', 'libx265', '-crf', str(cfg['出片'].get('crf', 4)), '-preset', 'slow', '-tag:v', 'hvc1',
                 '-x265-params', 'no-sao=1:deblock=-2,-2:aq-mode=3:log-level=error']
@@ -832,7 +834,7 @@ class 任务:
         lp = (out.rsplit('.', 1)[0] + '_log.json') if mode == 'full' else os.path.join(out, 'log.json')
         rec = {'交叉淡化': info, '逐帧': log}
         if self.ops: rec['工序'] = self.cfg['工序']         # 含试验工序代码的 sha256（compose_cfg 填的）
-        with open(lp, 'w') as f: json.dump(rec, f, ensure_ascii=False)
+        with open(lp, 'w', encoding='utf-8') as f: json.dump(rec, f, ensure_ascii=False)
         return dict(out=out, log=lp, frames=sorted(pngs) if mode != 'full' else self.N, fades=info,
                     work=list(self.ws), overlay=self.overlay)
 
@@ -887,7 +889,7 @@ class 任务:
                 compress(self.cfg, mid, out)
                 if not self.cfg['出片'].get('保留中间文件'): os.remove(mid)
         lp = (out.rsplit('.', 1)[0] + '_log.json') if mode == 'full' else os.path.join(out, 'log.json')
-        with open(lp, 'w') as f: json.dump({'出片方式': 'YUV增量', '工序': self.cfg.get('工序'), '逐帧': log}, f, ensure_ascii=False)
+        with open(lp, 'w', encoding='utf-8') as f: json.dump({'出片方式': 'YUV增量', '工序': self.cfg.get('工序'), '逐帧': log}, f, ensure_ascii=False)
         return dict(out=out, log=lp, frames=sorted(pngs) if mode != 'full' else self.N, fades=info, work=list(self.ws), overlay=True)
 
     def align(self):

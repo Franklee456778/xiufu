@@ -136,14 +136,12 @@ def test_region_follow(media, tmp_path, monkeypatch):
     """整段·跟着人动：第 5 帧画一笔，SAM（假的：每帧往右挪 2 像素）跟完，每一帧按跟出来的形状加进替换区；即时画面接口给这一帧的合成。"""
     from fastapi.testclient import TestClient
     from xiufu import server
-    from test_handmask import FAKE, DX
-    import stat, sys
+    from test_handmask import FAKE, DX, fake_sam_python
     home = tmp_path / 'sam2'
-    (home / 'venv' / 'bin').mkdir(parents=True); (home / 'sam2' / 'checkpoints').mkdir(parents=True)
+    (home / 'sam2' / 'checkpoints').mkdir(parents=True)
     (home / 'sam2' / 'checkpoints' / 'sam2.1_hiera_base_plus.pt').write_text('假的')
-    runner = home / 'fake_runner.py'; runner.write_text(FAKE.replace('{dx}', str(DX)))
-    py = home / 'venv' / 'bin' / 'python'; py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{runner}" "$3"\n')
-    py.chmod(py.stat().st_mode | stat.S_IEXEC); monkeypatch.setenv('XIUFU_SAM2', str(home))
+    runner = home / 'fake_runner.py'; runner.write_text(FAKE.replace('{dx}', str(DX)), encoding='utf-8')
+    fake_sam_python(home, runner, monkeypatch); monkeypatch.setenv('XIUFU_SAM2', str(home))
     P = _project(media, tmp_path); pdir = P.dir
     r = P.apply('region_track_stroke', {'patch': 0, 'frame': 5, 'stroke': _stroke([[30, 160], [40, 160]], 10)})
     assert r['跟踪项'] == 1

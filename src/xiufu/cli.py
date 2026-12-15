@@ -14,6 +14,7 @@
   xiufu plan 工程 --box 1 --platform Flow [--in N --out N]          看分段
   xiufu export 工程 --box 1 --platform H3|Flow|SD2.5 [--in N --out N] [--bitrate 80M]   导出生成素材
   xiufu depth setup|status                         深度环境（Depth-Anything-V2-Small，锁死；建在 ~/.cache/xiufu_depth）
+  xiufu face-env setup|status                      Windows 找脸环境（MediaPipe；Mac 用系统自带 Vision，不用装）
   xiufu upscale 工程 ['JSON设置'] [--plan]          提升画质素材（@视频1：人头模糊+深度 / 全帧深度 / 原片），--plan 只看不跑
   xiufu proxy 工程                                生成代理文件（给 Mac 程序播放）
   xiufu track 工程 --block 1 --frame 120 --point 1800,950   颜色块跟踪点（引擎逐帧跟，结果写成关键帧）
@@ -45,6 +46,10 @@ def main(argv=None):
         from . import depth
         sub = argv[1] if len(argv) > 1 else 'status'
         _p(depth.setup() if sub == 'setup' else depth.status()); return
+    if c0 == 'face-env':         # Windows 找脸环境：同上，不经引擎
+        from . import facedet
+        sub = argv[1] if len(argv) > 1 else 'status'
+        _p(facedet.setup() if sub == 'setup' else facedet.status()); return
     from .client import Client, EngineError, _alive, _state, start_engine, stop_engine
     if c0 == 'engine':
         redact = lambda d: {k: ('***' if k == 'token' else v) for k, v in d.items()} if isinstance(d, dict) else d

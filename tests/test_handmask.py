@@ -160,15 +160,27 @@ np.save(a['第一遍'], res)
 '''
 
 
+def fake_sam_python(home, runner, monkeypatch):
+    """冒充 SAM 2 环境的 python：引擎这样调 python -I sam_runner.py 任务.json，冒充的只把第 3 个参数交给 runner。
+    Mac / Linux：venv/bin/python 写成 sh 脚本；Windows 不能拿脚本冒充 python.exe，写成 .cmd 并用 XIUFU_SAM2_PYTHON 指过去。"""
+    if sys.platform == 'win32':
+        py = home / 'fake_python.cmd'
+        py.write_text(f'@"{sys.executable}" "{runner}" %3\r\n', encoding='utf-8')
+        monkeypatch.setenv('XIUFU_SAM2_PYTHON', str(py))
+        return
+    (home / 'venv' / 'bin').mkdir(parents=True, exist_ok=True)
+    py = home / 'venv' / 'bin' / 'python'
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{runner}" "$3"\n')
+    py.chmod(py.stat().st_mode | stat.S_IEXEC)
+
+
 @pytest.fixture
 def fake_sam(tmp_path, monkeypatch):
     home = tmp_path / 'sam2'
-    (home / 'venv' / 'bin').mkdir(parents=True); (home / 'sam2' / 'checkpoints').mkdir(parents=True)
+    (home / 'sam2' / 'checkpoints').mkdir(parents=True)
     (home / 'sam2' / 'checkpoints' / 'sam2.1_hiera_large.pt').write_text('假的')
-    runner = home / 'fake_runner.py'; runner.write_text(FAKE.replace('{dx}', str(DX)))
-    py = home / 'venv' / 'bin' / 'python'
-    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{runner}" "$3"\n')       # 引擎这样调：python -I sam_runner.py 任务.json
-    py.chmod(py.stat().st_mode | stat.S_IEXEC)
+    runner = home / 'fake_runner.py'; runner.write_text(FAKE.replace('{dx}', str(DX)), encoding='utf-8')
+    fake_sam_python(home, runner, monkeypatch)
     monkeypatch.setenv('XIUFU_SAM2', str(home))
     return home
 

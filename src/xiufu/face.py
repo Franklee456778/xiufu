@@ -21,6 +21,8 @@ import hashlib, json, math, os, subprocess, sys, time
 
 import numpy as np
 
+from . import plat
+
 GAP, LINK = 36, 160         # 连轨迹：最多隔几帧、中心距离上限（1080 高的像素）
 CLIP, WEAK = 0.92, 0.65     # 宽 < 0.92 全宽 = 被裁；进出画时 < 0.65 全宽的框不可信
 FIT = 24                    # 外推用最后多少帧检测拟合速度
@@ -28,7 +30,7 @@ MAXEXT = 48                 # 外推最多几帧（速度量出来太慢时，2 
 SIZES = {'标准': {'宽': 0.60, '高': 0.74, '上移': 0.08}, '大': {'宽': 0.72, '高': 0.80, '上移': 0.10}}
 SIDES = ('自动', '左', '右', '无')
 DETECT_MAX = 2048           # 检测时长边最多这么大
-CACHE = os.path.expanduser('~/Library/Caches/视频修复工具')
+CACHE = plat.cache_dir()
 
 
 def is_face_block(c):
@@ -145,10 +147,23 @@ class FaceError(Exception): pass
 
 
 # ---------- 检测 ----------
-def detector(src_code=None, name='face_detect', env='XIUFU_FACE_DETECTOR'):
+def use_mediapipe():
+    """Windows 没有 Vision，用 MediaPipe（facedet.py）；Mac 上设 XIUFU_FACE_BACKEND=mediapipe 也走它（开发对比用）。"""
+    return plat.IS_WIN or os.environ.get('XIUFU_FACE_BACKEND') == 'mediapipe'
+
+
+def backend_name(exe):
+    return 'MediaPipe' if isinstance(exe, list) else 'macOS Vision'
+
+
+def detector(src_code=None, name='face_detect', env='XIUFU_FACE_DETECTOR', mode='face'):
     """编好的检测程序（按源码指纹缓存在 ~/Library/Caches/视频修复工具/）。环境变量 XIUFU_FACE_DETECTOR 可换成别的程序（同样的输入输出，测试用）。
-    src_code / name / env：别的 Swift 小程序（提升画质的人脸关键点 upscale.SWIFT_EYES）也用这一套编译缓存。"""
+    src_code / name / env：别的 Swift 小程序（提升画质的人脸关键点 upscale.SWIFT_EYES）也用这一套编译缓存。
+    Windows：返回 MediaPipe 检测程序的命令（列表，后面接 宽 高）；mode = face / eyes。"""
     if os.environ.get(env): return os.environ[env]
+    if use_mediapipe():
+        from . import facedet
+        return facedet.command(mode)
     src_code = src_code or SWIFT
     h = hashlib.sha256(src_code.encode()).hexdigest()[:12]
     exe = os.path.join(CACHE, f'{name}_{h}')
@@ -182,7 +197,7 @@ def _box_intersects(b, roi, pad=0.05):
 def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, extra=0, roi=None):
     """逐帧找脸。返回每帧 [[x, y, 宽, 高, 置信度], ...]（原片像素）。
     roi = 导出框 [x, y, w, h]（给了就只在导出框附近裁切高分辨率检测并过滤到框内；不给就全画面检测）。
-    exe / extra：别的检测程序，框后面多给 extra 个数（原样带回）。"""
+    exe / extra：别的检测程序（路径，或 Windows 的 MediaPipe 命令列表），框后面多给 extra 个数（原样带回）。"""
     exe = exe or detector()
     cx, cy, cw, ch = 0, 0, W, H
     if roi is not None:
@@ -199,7 +214,7 @@ def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, ex
     is_crop = (cx, cy, cw, ch) != (0, 0, W, H)
     if long_side > DETECT_MAX:
         s = DETECT_MAX / long_side
-    elif is_crop and not os.environ.get('XIUFU_FACE_DETECTOR') and long_side < 1280:
+    elif is_crop and not os.environ.get('XIUFU_FACE_DETECTOR') and long_side < 1280:     # 两种检测器都一样：小裁切放大到 1280 再找
         s = min(2.0, 1280.0 / long_side)
     else:
         s = 1.0
@@ -208,10 +223,11 @@ def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, ex
     crop_f = f'crop={cw}:{ch}:{cx}:{cy},' if (cx, cy, cw, ch) != (0, 0, W, H) else ''
     vf = (f'{crop_f}scale={dw}:{dh}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int,format=bgra')
     scope = f'导出框 {roi[2]}×{roi[3]}（裁 {cw}×{ch}）' if roi is not None else f'全画面 {W}×{H}'
-    say(f'找脸：{scope}' + (f' → 检测 {dw}×{dh}' if (dw, dh) != (cw, ch) else '') + f'，{N} 帧，macOS Vision')
+    say(f'找脸：{scope}' + (f' → 检测 {dw}×{dh}' if (dw, dh) != (cw, ch) else '') + f'，{N} 帧，{backend_name(exe)}')
     dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', path, '-map', '0:v:0', '-vf', vf, '-fps_mode', 'passthrough',
                             '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
-    det = subprocess.Popen([*([sys.executable] if exe.endswith('.py') else []), exe, str(dw), str(dh)], stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    cmd = [*exe] if isinstance(exe, list) else [*([sys.executable] if exe.endswith('.py') else []), exe]
+    det = subprocess.Popen([*cmd, str(dw), str(dh)], stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     dec.stdout.close()
     fx, fy = cw / dw, ch / dh
     res = []

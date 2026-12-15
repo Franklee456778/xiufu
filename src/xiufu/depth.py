@@ -15,6 +15,8 @@ import hashlib, json, os, subprocess, sys
 
 import numpy as np
 
+from . import plat
+
 MODEL_ID = 'depth-anything/Depth-Anything-V2-Small-hf'      # Apache-2.0；Base/Large/Giant 是 CC-BY-NC，不许用
 REVISION = '5426e4f0f36572d16453bbda7a8389317b1bef99'
 WEIGHT_SHA256 = '3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70'
@@ -42,7 +44,7 @@ def status():
     if os.environ.get('XIUFU_DEPTH_RUNNER'):      # 测试用：假的深度程序（同样的输入输出），用引擎自己的 Python 跑
         return {'可用': True, 'python': sys.executable, '模型': MODEL_ID, '快照': REVISION, '许可': LICENSE, '模型目录': model_dir(),
                 '问题': None, '说明': f'测试：用 {os.environ["XIUFU_DEPTH_RUNNER"]}'}
-    py = os.path.join(home(), 'venv', 'bin', 'python')
+    py = plat.venv_python(os.path.join(home(), 'venv'))
     md = model_dir()
     have_model = all(os.path.exists(os.path.join(md, f)) for f in ('config.json', 'preprocessor_config.json', 'model.safetensors'))
     probs = []
@@ -56,9 +58,11 @@ def status():
 def setup(say=print):
     """建深度环境（uv，先离线用缓存，不行再联网）并把锁定的模型快照拉到本机。"""
     import shutil
-    uv = shutil.which('uv') or os.path.expanduser('~/.local/bin/uv')
-    if not os.path.exists(uv): raise DepthError('要 uv 建环境：终端运行 curl -LsSf https://astral.sh/uv/install.sh | sh')
-    venv = os.path.join(home(), 'venv'); py = os.path.join(venv, 'bin', 'python')
+    uv = shutil.which('uv') or os.path.expanduser('~/.local/bin/' + plat.exe_name('uv'))
+    if not os.path.exists(uv):
+        raise DepthError('要 uv 建环境：' + ('PowerShell 运行 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"'
+                                         if plat.IS_WIN else '终端运行 curl -LsSf https://astral.sh/uv/install.sh | sh'))
+    venv = os.path.join(home(), 'venv'); py = plat.venv_python(venv)
     if not os.path.exists(py):
         say(f'建环境 {venv}（Python {PYTHON}）')
         subprocess.run([uv, 'venv', '-q', '--python', PYTHON, venv], check=True)

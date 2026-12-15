@@ -126,6 +126,7 @@ def test_keying_lua_and_param_sanitization(proj, monkeypatch):
     assert '\n' not in s and '\x00' not in s and s == r'"/tmp/a\"b\nc\\d.mp4"'
 
     monkeypatch.setattr(keying, 'status', lambda: {'可用': True, 'Fusion': '/mock', 'fuscript': '/mock/fuscript', '问题': None})
+    monkeypatch.setattr(keying.plat, 'IS_WIN', False)      # 查的是参数过滤；Windows 版本来就拦住整个抠像（test_windows.py）
     with pytest.raises(ValueError):
         keying.job_args(P, '正常抠像', {'高阈': '0.5; os.execute("id")'}, 'j1')
     with pytest.raises(ValueError):

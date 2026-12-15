@@ -1,4 +1,5 @@
 """代理文件：给 Mac 程序播放、逐帧拖动用（ProRes 422 Proxy，苹果自带的 prores_videotoolbox 编码）。
+Windows 没有苹果编码器：H.264 全 I 帧（每帧都是关键帧，逐帧拖动不卡）8 位 + AAC，放 代理.mp4，网页界面（WebView2）能直接播。
 
 - 长边超过 3840 的（8K）缩到 4K；1080、4K 原片保持原尺寸
 - 画面第 0 帧的时间是 0，第 n 帧在 n / 帧率；带音频（原片音轨，或工程设的音频文件，按「音频起点」对齐第 0 帧），PCM
@@ -7,10 +8,11 @@
 """
 import json, os, subprocess, time
 
+from . import plat
 from .media import audio_streams, video_start
 
 MAX_SIDE = 3840
-FILE, META = os.path.join('缓存', '代理.mov'), os.path.join('缓存', '代理.json')
+FILE, META = os.path.join('缓存', '代理.mp4' if plat.IS_WIN else '代理.mov'), os.path.join('缓存', '代理.json')
 
 
 def size_for(W, H):
@@ -50,7 +52,7 @@ def job_args(P):
 
 def run(a, progress=None, say=print):
     PW, PH = size_for(a['宽'], a['高'])
-    tmp = a['out'][:-4] + '.tmp.mov'
+    tmp = a['out'][:-4] + '.tmp' + a['out'][-4:]
     os.makedirs(os.path.dirname(a['out']), exist_ok=True)
     vf = 'setpts=PTS-STARTPTS'
     from .compose import color_of
@@ -65,11 +67,14 @@ def run(a, progress=None, say=print):
     cmd += ['-map', '0:v:0']
     if au:
         cmd += ['-map', '0:a:0' if au['文件'] == a['原片'] else '1:a:0',
-                '-af', f'atrim=start={au["起"]:.6f},asetpts=PTS-STARTPTS', '-c:a', 'pcm_s16le']
-    cmd += ['-vf', vf, '-fps_mode', 'passthrough', '-c:v', 'prores_videotoolbox', '-profile:v', 'proxy',
-            '-pix_fmt', 'p210le', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+                '-af', f'atrim=start={au["起"]:.6f},asetpts=PTS-STARTPTS', *(['-c:a', 'aac', '-b:a', '256k'] if plat.IS_WIN else ['-c:a', 'pcm_s16le'])]
+    if plat.IS_WIN:
+        venc, kind = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-g', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart'], 'H.264 全 I 帧'
+    else:
+        venc, kind = ['-c:v', 'prores_videotoolbox', '-profile:v', 'proxy', '-pix_fmt', 'p210le'], 'ProRes 422 Proxy'
+    cmd += ['-vf', vf, '-fps_mode', 'passthrough', *venc, '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
             '-color_range', 'tv', tmp]
-    say(f'代理：{a["宽"]}×{a["高"]} → {PW}×{PH}，ProRes 422 Proxy，音频：{au["文件"] if au else "无"}')
+    say(f'代理：{a["宽"]}×{a["高"]} → {PW}×{PH}，{kind}，音频：{au["文件"] if au else "无"}')
     t0 = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
     for line in p.stdout:

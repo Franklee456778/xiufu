@@ -7,9 +7,9 @@
 - 导出框、颜色块（格式 2 起）：几何规则见 boxes.py；每个框、每块颜色块有固定编号，界面和智能体同时改也不会改错对象
 - 撤销 / 重做是多级的（撤销栈记在工程里）；编号、成片记录、导出档案不随撤销回退（文件是真实存在的）
 """
-import copy, datetime, fcntl, glob, json, math, os, shutil, subprocess
+import copy, datetime, glob, json, math, os, shutil, subprocess
 
-from . import __version__, boxes, naming
+from . import __version__, boxes, naming, plat
 from .compose import frame_rate, probe, timecode
 from .media import audio_codec, audio_streams, frame_count, has_video
 from . import ops as opsmod
@@ -93,9 +93,10 @@ def _reclaim_stale_project_lock(lock_path):
     except Exception:
         pass
     try:
-        out = subprocess.run(['/usr/sbin/lsof', '-t', lock_path], capture_output=True, text=True, timeout=3).stdout
-        for x in out.split():
-            if x.strip().isdigit(): pids.append(int(x.strip()))
+        if not plat.IS_WIN:      # Windows 没有 lsof：只认锁文件里写的进程号
+            out = subprocess.run(['/usr/sbin/lsof', '-t', lock_path], capture_output=True, text=True, timeout=3).stdout
+            for x in out.split():
+                if x.strip().isdigit(): pids.append(int(x.strip()))
     except Exception:
         pass
     killed = []
@@ -104,10 +105,13 @@ def _reclaim_stale_project_lock(lock_path):
             # 若当前就是 server 进程 (my_pid == cur_server_pid)，那么任何 pid != my_pid 都是旧孤儿引擎！
             continue
         try:
-            cmd = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=2).stdout
+            cmd = plat.win_cmdline(pid) if plat.IS_WIN else \
+                subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=2).stdout
         except Exception:
             cmd = ''
         if ('xiufu' in cmd.lower() or 'python' in cmd.lower()) and 'xiufu mcp' not in cmd.lower() and 'pytest' not in cmd.lower():
+            if plat.IS_WIN:
+                plat.win_end(pid); killed.append(pid); continue
             try:
                 os.kill(pid, signal.SIGTERM)
                 killed.append(pid)
@@ -119,12 +123,16 @@ def _reclaim_stale_project_lock(lock_path):
     while time.time() < deadline:
         alive = []
         for p in killed:
+            if plat.IS_WIN:
+                if plat.win_alive(p): alive.append(p)
+                continue
             try: os.kill(p, 0); alive.append(p)
             except OSError: pass
         if not alive:
             return True
         time.sleep(0.1)
     for p in killed:
+        if plat.IS_WIN: plat.win_end(p, force=True); continue
         try: os.kill(p, signal.SIGKILL)
         except OSError: pass
     time.sleep(0.15)
@@ -142,11 +150,11 @@ class Project:
             lock_path = os.path.join(self.dir, '.lock')
             self._lockfd = open(lock_path, 'a+')
             try:
-                fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                plat.lock(self._lockfd)
             except BlockingIOError:
                 if _reclaim_stale_project_lock(lock_path):
                     try:
-                        fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        plat.lock(self._lockfd)
                     except BlockingIOError:
                         self._lockfd.close(); self._lockfd = None
                         raise LockedError(f'工程正被另一个引擎进程打开：{self.dir}')
@@ -259,7 +267,7 @@ class Project:
 
     def close(self):
         if self._lockfd:
-            fcntl.flock(self._lockfd, fcntl.LOCK_UN); self._lockfd.close(); self._lockfd = None
+            plat.unlock(self._lockfd); self._lockfd.close(); self._lockfd = None
 
     @property
     def rev(self):
@@ -1234,6 +1242,7 @@ class Project:
         out = []
         has_ops = any(not o.get('停用') for o in self.data.get('工序') or [])     # 只用工序改原片（如换色）可以没有补丁
         if self.data['出片'].get('方式') == '透明':         # 抠像：出 ProRes 4444 带透明通道，不用补丁、工序
+            if plat.IS_WIN: return ['Windows 版没有抠像功能，出片方式不能是「透明」']
             k = self.data['出片'].get('抠像')
             a = next((x for x in self.data.get('素材') or [] if x['名字'] == k), None)
             if a is None or a['种类'] != '抠像': out.append(f'透明出片要指定抠像素材：param_set 出片.抠像 = 素材名（现在是 {k!r}）')

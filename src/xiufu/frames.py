@@ -57,7 +57,7 @@ def latest_samples(proj_dir, n, which='out'):
 def _sample(d, n, which, roi):
     a = cv2.imread(os.path.join(d, f'f{n:03d}_{which}.png'), cv2.IMREAD_UNCHANGED)
     a = (a[..., ::-1] if a.ndim == 3 else a[..., None].repeat(3, -1)).astype(np.float32) / (65535 if a.dtype == np.uint16 else 255)
-    meta = json.load(open(os.path.join(d, 'meta.json')))
+    meta = json.load(open(os.path.join(d, 'meta.json'), encoding='utf-8'))
     ox, oy = (meta['work'][0], meta['work'][1]) if meta['overlay'] else (0, 0)
     if roi:
         x, y, w, h = roi

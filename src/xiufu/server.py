@@ -16,6 +16,7 @@ from .client import STATE_DIR, STATE_FILE
 from .frames import block_alpha_png, cfg_hash, frame_png, luma_blocks
 from .project import ConflictError, LockedError, Project, ProjectError
 from .settings_import import import_settings
+from . import tools
 from .tools import ffmpeg_status
 
 JOB_TYPES = ('measure', 'align', 'samples', 'full', 'export', 'proxy', 'track', 'auto', 'solve', 'asset', 'qc', 'pack', 'hand', 'preview', 'region_track', 'face', 'face_render', 'upscale', 'upscale_blur_track')
@@ -31,7 +32,7 @@ JOB_DOC = {
     'proxy': '生成播放用代理。args: 无',
     'track': '颜色块跟踪点。args: block, frame, point=[x, y]',
     'hand': '手画遮罩跟踪（SAM 2）：把颜色块 block 每个提示帧画的形状当提示，往后往前逐帧跟，结果登记成素材「手画N」，颜色块按它逐帧涂（可撤销）。args: block',
-    'face': '人脸涂绿·找脸（macOS Vision 逐帧找脸 → 连成每个人的轨迹 → 边上半张脸、进出画自动处理），结果写进工程「人脸」（每个人默认都涂，可撤销）。'
+    'face': '人脸涂绿·找脸（逐帧找脸：Mac 用 Vision、Windows 用 MediaPipe → 连成每个人的轨迹 → 边上半张脸、进出画自动处理），结果写进工程「人脸」（每个人默认都涂，可撤销）。'
             'args: box=导出框编号（给了就在这个框里加一块人脸颜色块，导出 Flow / H3 时涂好）, render=true（接着整幅出片，= 一键）',
     'face_render': '人脸涂绿·整幅出片：按工程「人脸」现在的设置把整条原片的脸涂成绿椭圆（YUV 直接改，脸外逐位不动），'
                    'H.265 10 位 crf 4 → 导出/ZB_日期_镜号绿脸NN.mp4（给 Kling 等直接用整条）。args: 无',
@@ -136,7 +137,7 @@ class Engine:
         if type not in JOB_TYPES: raise ProjectError(f'没有这种任务：{type}（可选 {", ".join(JOB_TYPES)}）')
         ff = ffmpeg_status()
         if not ff['可用']: ff = ffmpeg_status(refresh=True)          # 可能刚装好
-        if not ff['可用']: raise ProjectError(f'{ff["问题"]}：打开视频修复工具会提示安装，或在终端运行 brew install ffmpeg')
+        if not ff['可用']: raise ProjectError(f'{ff["问题"]}：{tools.INSTALL_HINT}')
         P = self.open(dir)
         jid = datetime.datetime.now().strftime('%m%d-%H%M%S-') + uuid.uuid4().hex[:4]
         d = P.data
@@ -641,6 +642,14 @@ def depth_status():
     return depth.status()
 
 
+@app.get('/facedet/status')
+def facedet_status():
+    """找脸用什么：Mac 是系统自带 Vision（不用装）；Windows 是 MediaPipe 环境（xiufu face-env setup）。"""
+    if not face.use_mediapipe(): return {'可用': True, '检测器': 'macOS Vision', '问题': None}
+    from . import facedet
+    return {**facedet.status(), '检测器': 'MediaPipe'}
+
+
 @app.get('/keying/status')
 def keying_status():
     return keying.status()
@@ -650,6 +659,7 @@ def keying_status():
 def keying_pick(dir: str, n: int, x: float, y: float):
     """画面吸管取色：在原片第 n 帧 (x, y) 处取 9×9 邻域中位数背景幕色（BT.709 0–1 RGB）。"""
     def f():
+        keying.require()
         P = E.open(dir); o = P.data['原片']
         return keying.pick_screen_color(o['文件'], o['宽'], o['高'], n, x, y)
     return _guard(f)
@@ -662,6 +672,7 @@ def keying_preview(dir: str, n: int, screen: str = '自动', low: float = 0.05, 
     def f():
         import cv2, numpy as np
         from .compose import frames
+        keying.require()
         P = E.open(dir); o = P.data['原片']
         W, H = o['宽'], o['高']
         im = next(frames(o['文件'], W, H, start=max(0, min(int(n), o['帧数'] - 1)), count=1), None)
@@ -915,7 +926,8 @@ def _free_port(start):
 
 def main():
     global E, SERVER_TOKEN
-    import fcntl, uvicorn
+    import uvicorn
+    from . import plat
     from .client import cleanup_orphan_servers
     ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=47821)
     a = ap.parse_args()
@@ -926,10 +938,10 @@ def main():
     cleanup_orphan_servers(keep_pids=(os.getpid(),))
     singleton_fd = open(os.path.join(STATE_DIR, 'server.lock'), 'a+')
     try:
-        fcntl.flock(singleton_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plat.lock(singleton_fd)
     except BlockingIOError:
         cleanup_orphan_servers(keep_pids=(os.getpid(),))
-        fcntl.flock(singleton_fd, fcntl.LOCK_EX)
+        plat.lock(singleton_fd, block=True)
     singleton_fd.seek(0); singleton_fd.truncate(); singleton_fd.write(str(os.getpid())); singleton_fd.flush()
     port = _free_port(a.port)
     SERVER_TOKEN = secrets.token_hex(32)

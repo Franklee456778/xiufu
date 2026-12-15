@@ -220,7 +220,7 @@ def eyes_detect(path, W, H, N, matrix, cache, progress=None, say=print):
     """整条原片的人脸关键点（带缓存）：每帧 [[x, y, 宽, 高, 置信度, 左眼, 右眼], ...]。"""
     if os.path.exists(cache):
         with open(cache, encoding='utf-8') as f: return json.load(f)
-    exe = face.detector(SWIFT_EYES, 'face_eyes', 'XIUFU_EYES_DETECTOR')
+    exe = face.detector(SWIFT_EYES, 'face_eyes', 'XIUFU_EYES_DETECTOR', mode='eyes')
     det = face.detect(path, W, H, N, matrix, progress, say, exe=exe, extra=3)
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     with open(cache, 'w', encoding='utf-8') as f: json.dump(det, f)

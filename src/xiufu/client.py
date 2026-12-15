@@ -3,9 +3,9 @@ import json, os, signal, subprocess, sys, time
 
 import httpx
 
-from . import API, CODE_HASH, __version__, _calc_code_hash
+from . import API, CODE_HASH, __version__, _calc_code_hash, plat
 
-STATE_DIR = os.path.expanduser('~/Library/Application Support/视频修复工具')
+STATE_DIR = plat.state_dir()
 STATE_FILE = os.path.join(STATE_DIR, 'engine.json')
 
 
@@ -14,7 +14,7 @@ class EngineError(Exception): pass
 
 def _state():
     try:
-        with open(STATE_FILE) as f: return json.load(f)
+        with open(STATE_FILE, encoding='utf-8') as f: return json.load(f)
     except (OSError, ValueError):
         return None
 
@@ -42,9 +42,10 @@ def start_engine():
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try: os.chmod(log_path, 0o600)
     except OSError: pass
-    with os.fdopen(fd, 'a') as log:
-        subprocess.Popen([sys.executable, '-m', 'xiufu.server'], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
+    # Windows：引擎（和它开的子进程）一律 UTF-8 模式——不然按系统编码（中文系统 GBK）读写中文 JSON、解 ffmpeg 输出会出错
+    env = {**os.environ, 'PYTHONUTF8': '1'} if plat.IS_WIN else None
+    with os.fdopen(fd, 'a', encoding='utf-8') as log:
+        plat.detached_popen([sys.executable, '-m', 'xiufu.server'], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env)
     for _ in range(150):
         time.sleep(0.1)
         st = _state()
@@ -53,6 +54,7 @@ def start_engine():
 
 
 def _running(pid):
+    if plat.IS_WIN: return plat.win_alive(pid)
     try:
         os.kill(pid, 0); return True
     except ProcessLookupError:
@@ -67,17 +69,23 @@ def cleanup_orphan_servers(keep_pids=()):
     if st and st.get('pid') and int(st['pid']) not in keep:
         pids.add(int(st['pid']))
     try:
-        out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, timeout=3).stdout
-        for line in out.splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) != 2 or not parts[0].isdigit(): continue
-            pid, cmd = int(parts[0]), parts[1]
+        if plat.IS_WIN:
+            procs = plat.win_processes()
+        else:
+            procs = []
+            out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit(): continue
+                procs.append((int(parts[0]), parts[1]))
+        for pid, cmd in procs:
             if pid in keep: continue
             if ('xiufu.server' in cmd or 'xiufu serve' in cmd or 'xiufu-serve' in cmd) and 'xiufu mcp' not in cmd:
                 pids.add(pid)
     except Exception:
         pass
     for pid in pids:
+        if plat.IS_WIN: plat.win_end(pid); continue
         try: os.kill(pid, signal.SIGTERM)
         except OSError: pass
     deadline = time.time() + 4.5
@@ -86,6 +94,7 @@ def cleanup_orphan_servers(keep_pids=()):
         time.sleep(0.1)
         alive = {p for p in alive if _running(p)}
     for pid in alive:
+        if plat.IS_WIN: plat.win_end(pid, force=True); continue
         try: os.kill(pid, signal.SIGKILL)
         except OSError: pass
     if alive:

@@ -1,0 +1,37 @@
+# 引擎测试（Windows 版方案 第 5 节）：每次推代码，在真 Windows 和 Mac 上各装一遍依赖、跑全部测试。
+# Windows 没有显卡：SAM 2 / 深度用假的子程序测流程，真跑要朋友的 N 卡；找脸用 MediaPipe（xiufu face-env setup 现装）。
+name: 引擎测试
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"          # 和引擎在 Windows 上的运行方式一致（client.start_engine 也这样开）
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: 装 ffmpeg（要带 libx265）
+        run: choco install ffmpeg -y --no-progress
+      - name: 装引擎依赖（uv.lock 钉死）
+        run: uv sync --frozen
+      - name: 建找脸环境（MediaPipe + 两个模型，核对 sha256）
+        run: uv run xiufu face-env setup
+      - name: 跑测试
+        run: uv run pytest -q -p no:cacheprovider -rs
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: 装 ffmpeg
+        run: brew install ffmpeg
+      - name: 装引擎依赖（uv.lock 钉死）
+        run: uv sync --frozen
+      - name: 跑测试
+        run: uv run pytest -q -p no:cacheprovider -rs

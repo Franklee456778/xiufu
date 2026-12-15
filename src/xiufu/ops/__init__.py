@@ -17,6 +17,8 @@
 """
 import ast, datetime, hashlib, importlib.util, json, os
 
+from .. import plat
+
 KINDS = {}
 
 
@@ -120,7 +122,7 @@ def stage_of(kind, proj_dir=None):
 
 
 def _trust_path():
-    return os.environ.get('XIUFU_TRUST_FILE') or os.path.expanduser('~/Library/Application Support/视频修复工具/trusted_ops.json')
+    return os.environ.get('XIUFU_TRUST_FILE') or os.path.join(plat.state_dir(), 'trusted_ops.json')
 
 
 def _load_trusted():

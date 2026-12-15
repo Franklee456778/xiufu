@@ -256,7 +256,7 @@ def hand_track(project: str, block: int) -> dict[str, Any]:
 
 @mcp.tool()
 def face_detect(project: str, box: int | None = None, render: bool = False) -> dict[str, Any]:
-    """人脸涂绿·找脸（替代笔刷 + SAM 2 手画脸）：macOS Vision 逐帧找脸，连成每个人的轨迹（从左到右编号 1、2、3…），
+    """人脸涂绿·找脸（替代笔刷 + SAM 2 手画脸）：逐帧找脸（Mac 用系统自带 Vision，Windows 用 MediaPipe），连成每个人的轨迹（从左到右编号 1、2、3…），
     画面边上的半张脸按内侧边 + 全脸宽定中心，进出画自动外推到出画；结果写进工程「人脸」（每人默认都涂，可撤销）。
     box = 导出框编号：在这个框里加一块人脸颜色块（导出 Flow / H3 时脸涂好）；render = true：接着整幅出片（一键，见 face_render）。
     返回任务号，用 job_wait 等；结果里每个人的帧范围、被裁帧、自动进出画到第几帧。"""

@@ -13,6 +13,7 @@ dependencies = [
     "httpx>=0.28",
     "mcp>=2.3,<3",
     "websockets>=15",
+    "psutil>=7; sys_platform == 'win32'",   # BSD-3：Windows 上管进程（Mac 照旧用 ps / lsof / os.kill）
 ]
 
 [project.scripts]

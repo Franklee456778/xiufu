@@ -8,12 +8,16 @@
 - Gemini CLI：有 gemini 命令就优先调 `gemini mcp add` 或改 ~/.gemini/settings.json 的 mcpServers.xiufu（先备份）
 - Cursor：改 ~/.cursor/mcp.json 的 mcpServers.xiufu（先备份）
 - Claude Desktop：改 ~/Library/Application Support/Claude/claude_desktop_config.json 的 mcpServers.xiufu（先备份）
+- Windows：固定入口 %LOCALAPPDATA%\\视频修复工具\\bin\\xiufu.exe（Windows 版的程序负责放，见 Windows版方案 第 3 节打包）；
+  Claude Desktop 的配置在 %APPDATA%\\Claude\\claude_desktop_config.json；其余几个都在用户目录下，和 Mac 同名
 - 先 plan() 给人看状态、要写什么、如果自动连接失败怎么手动配置；点直连就 apply()
 用法：xiufu connect [--show] [claude|codex|gemini|cursor|claude_desktop|all]
 """
 import datetime, json, os, re, shutil, subprocess
 
-ENTRY = os.path.expanduser('~/Library/Application Support/视频修复工具/bin/xiufu')
+from . import plat
+
+ENTRY = os.path.join(plat.state_dir(), 'bin', plat.exe_name('xiufu'))
 
 TARGETS = (
     ('Claude Code', 'claude', 'Claude'),
@@ -29,15 +33,31 @@ def _home(p):
 
 
 def claude_cli():
-    for p in (shutil.which('claude'), _home('~/.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'):
+    if plat.IS_WIN:
+        cands = (shutil.which('claude'), _home('~/.local/bin/claude.exe'), _home('~/.claude/local/claude.cmd'))
+    else:
+        cands = (shutil.which('claude'), _home('~/.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude')
+    for p in cands:
         if p and os.path.exists(p): return p
     return None
 
 
 def gemini_cli():
-    for p in (shutil.which('gemini'), '/opt/homebrew/bin/gemini', '/usr/local/bin/gemini'):
+    for p in ((shutil.which('gemini'),) if plat.IS_WIN else (shutil.which('gemini'), '/opt/homebrew/bin/gemini', '/usr/local/bin/gemini')):
         if p and os.path.exists(p): return p
     return None
+
+
+def claude_desktop_config():
+    if plat.IS_WIN:
+        return os.path.join(os.environ.get('APPDATA') or _home('~/AppData/Roaming'), 'Claude', 'claude_desktop_config.json')
+    return _home('~/Library/Application Support/Claude/claude_desktop_config.json')
+
+
+def _app_installed(mac_app, win_dir):
+    if plat.IS_WIN:
+        return os.path.isdir(os.path.join(os.environ.get('LOCALAPPDATA') or _home('~/AppData/Local'), *win_dir))
+    return os.path.isdir(mac_app)
 
 
 def codex_block(entry=ENTRY):
@@ -140,21 +160,21 @@ def plan(entry=ENTRY):
         '标识': 'cursor',
         '简称': 'Cursor',
         '已连好': bool(ccur and ccur.get('command') == entry),
-        '已安装': bool(os.path.isdir(_home('~/.cursor')) or os.path.isdir('/Applications/Cursor.app')),
+        '已安装': bool(os.path.isdir(_home('~/.cursor')) or _app_installed('/Applications/Cursor.app', ('Programs', 'cursor'))),
         '配置文件': cur_j,
         '做法': f'写入 {cur_j}：mcpServers.xiufu = {json.dumps(want_cur, ensure_ascii=False)}（先备份）',
         '手动步骤': f'1) 在 Cursor Settings → MCP，或直接编辑 {cur_j}\n2) 在 "mcpServers" 中加入：\n   "xiufu": {json.dumps(want_cur, ensure_ascii=False)}\n3) 在 Cursor MCP 列表中点刷新即可变成绿灯。',
     }
 
     # 5. Claude Desktop
-    cd_j = _home('~/Library/Application Support/Claude/claude_desktop_config.json')
+    cd_j = claude_desktop_config()
     cdcur = _read_json_server(cd_j)
     want_cd = json_snippet(entry, 'ClaudeDesktop', with_type=False)
     out['Claude Desktop'] = {
         '标识': 'claude_desktop',
         '简称': 'Claude桌面',
         '已连好': bool(cdcur and cdcur.get('command') == entry),
-        '已安装': bool(os.path.exists(cd_j) or os.path.isdir('/Applications/Claude.app')),
+        '已安装': bool(os.path.exists(cd_j) or _app_installed('/Applications/Claude.app', ('AnthropicClaude',))),
         '配置文件': cd_j,
         '做法': f'写入 {cd_j}：mcpServers.xiufu = {json.dumps(want_cd, ensure_ascii=False)}（先备份）',
         '手动步骤': f'1) 打开 Claude Desktop → Settings → Developer → Edit Config（{cd_j}）\n2) 在 "mcpServers" 中加入：\n   "xiufu": {json.dumps(want_cd, ensure_ascii=False)}\n3) 重启 Claude Desktop 即可。',
@@ -228,7 +248,7 @@ def apply(target, entry=ENTRY):
         b = _write_json_server(cj, json_snippet(entry, 'Cursor', with_type=False))
         return {'Cursor': f'已写进 {cj}' + (f'（备份 {b}）' if b else '')}
     if target == 'claude_desktop':
-        cdj = _home('~/Library/Application Support/Claude/claude_desktop_config.json')
+        cdj = claude_desktop_config()
         b = _write_json_server(cdj, json_snippet(entry, 'ClaudeDesktop', with_type=False))
         return {'Claude Desktop': f'已写进 {cdj}' + (f'（备份 {b}）' if b else '')}
     raise ValueError(f'target 只能是 claude / codex / gemini / cursor / claude_desktop / all，不是 {target!r}')

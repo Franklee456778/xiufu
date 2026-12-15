@@ -15,9 +15,20 @@ Fusion Studio 是用户买的正版（商用可以）。
 import glob, json, os, subprocess, time
 import numpy as np, cv2
 
+from . import plat
 from .compose import TAGS, frames, timecode
 
 FUSION_APPS = ['/Applications/Blackmagic Fusion 21/Fusion.app', '/Applications/Blackmagic Fusion 20/Fusion.app']
+
+
+# Windows 版不带抠像（用户 12-15 定：朋友用不到）：抠像素材、透明出片、吸管取色、单帧预览都在这里拦住
+NOT_ON_WINDOWS = 'Windows 版没有抠像功能（绿幕抠像只在 Mac 版上用）'
+
+
+def require():
+    if plat.IS_WIN:
+        from .project import ProjectError
+        raise ProjectError(NOT_ON_WINDOWS)
 
 
 def fusion_paths():
@@ -28,6 +39,8 @@ def fusion_paths():
 
 
 def status():
+    if plat.IS_WIN:
+        return {'可用': False, '内置可用': False, 'Fusion可用': False, 'Fusion': None, 'fuscript': None, '引擎': None, '问题': NOT_ON_WINDOWS}
     app, fs = fusion_paths()
     return {'可用': True, '内置可用': True, 'Fusion可用': bool(fs), 'Fusion': app, 'fuscript': fs,
             '引擎': '内置+Fusion' if fs else '内置（免装 Fusion）',
@@ -78,6 +91,7 @@ def _norm_bg_param(bg):
 
 def job_args(P, name, params, jid):
     from .project import ProjectError, safe_name
+    require()
     safe_name(name, '素材名')
     st = status()
     eng = params.get('引擎', '自动')
@@ -309,7 +323,7 @@ def _start_vision_core_helper(w, h, cache_dir):
     if not os.path.exists(bin_p):
         try:
             with open(src_p, 'w', encoding='utf-8') as f: f.write(SWIFT_PERSON_SEG)
-            r = subprocess.run(['swiftc', '-O', '-module-cache-path', '/tmp/xiufu-swift-cache', src_p, '-o', bin_p],
+            r = subprocess.run(['swiftc', '-O', '-module-cache-path', os.path.join(plat.tmp_dir(), 'xiufu-swift-cache'), src_p, '-o', bin_p],
                                capture_output=True, timeout=45)
             if r.returncode != 0: return None
         except Exception:
@@ -539,6 +553,7 @@ def finish_frame(rgb, al, cfg):
 
 # ---------- 「透明」出片 ----------
 def encoder_alpha(cfg, orig, size, out, tc, fps):
+    require()
     W, H = size
     prof = cfg['出片'].get('ProRes', '4444')
     cmd = ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba64le', '-s', f'{W}x{H}', '-r', fps, '-i', '-',
@@ -583,5 +598,5 @@ def run_alpha(T, mode, want=None, out=None, progress=None):
         enc.stdin.close(); enc.wait()
         if enc.returncode: raise RuntimeError(f'ProRes 4444 编码失败 {enc.returncode}')
     lp = (out.rsplit('.', 1)[0] + '_log.json') if mode == 'full' else os.path.join(out, 'log.json')
-    with open(lp, 'w') as f: json.dump({'出片方式': '透明', '抠像': rec['名字'], '设置': c}, f, ensure_ascii=False)
+    with open(lp, 'w', encoding='utf-8') as f: json.dump({'出片方式': '透明', '抠像': rec['名字'], '设置': c}, f, ensure_ascii=False)
     return dict(out=out, log=lp, frames=sorted(pngs) if mode != 'full' else T.N, fades={}, work=list(T.ws), overlay=True)

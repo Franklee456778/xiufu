@@ -1,5 +1,5 @@
 """M1：导出框、颜色块、撤销重做、导出生成素材、代理、取帧的单元测试（用 ffmpeg 现做测试视频，不碰真素材）。跑：uv run pytest -q"""
-import json, os, subprocess, time
+import json, os, subprocess, sys, time
 
 import numpy as np, cv2
 import pytest
@@ -378,7 +378,10 @@ def test_proxy_8k_to_4k(engine, tmp_path):
     st = c.get('/project/proxy', params={'dir': pdir}).json()
     assert st['状态'] == '有' and (st['宽'], st['高'], st['帧数']) == (3840, 2160, 12)
     v = _ffprobe(st['文件'])['streams'][0]
-    assert (v['codec_name'], v['profile'], v['pix_fmt'], int(v['nb_read_packets'])) == ('prores', 'Proxy', 'yuv422p10le', 12)
+    if sys.platform == 'win32':     # Windows 没有苹果 ProRes 编码器：H.264 全 I 帧
+        assert (v['codec_name'], v['pix_fmt'], int(v['nb_read_packets'])) == ('h264', 'yuv420p', 12) and st['文件'].endswith('.mp4')
+    else:
+        assert (v['codec_name'], v['profile'], v['pix_fmt'], int(v['nb_read_packets'])) == ('prores', 'Proxy', 'yuv422p10le', 12)
     assert (v['color_primaries'], v['color_transfer'], v['color_space'], v['color_range']) == ('bt709', 'bt709', 'bt709', 'tv')
     snd = _video(str(tmp_path / 'snd.mov'), '64x64', 12, audio='sine=frequency=440:sample_rate=48000:d=1')
     r = c.post('/cmd', json={'dir': pdir, 'cmd': 'audio_set', 'args': {'file': snd, 'start': 0.25}})

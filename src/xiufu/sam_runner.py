@@ -22,7 +22,9 @@ def prob(x):
 
 def main(jf):
     a = json.load(open(jf, encoding='utf-8'))
-    dev = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    # Mac 有 Metal 用 mps（照旧）；Windows 有 NVIDIA 用 cuda（SAM 2 官方用法：bfloat16 自动混合精度，老显卡不支持 bf16 就全精度）
+    dev = 'mps' if torch.backends.mps.is_available() else 'cuda' if torch.cuda.is_available() else 'cpu'
+    amp = dev == 'mps' or (dev == 'cuda' and torch.cuda.is_bf16_supported())
     pred = build_sam2_video_predictor(a['配置'], a['模型'], device=dev)
     fdir = a['帧']
     n = len([f for f in os.listdir(fdir) if f.endswith('.jpg')])
@@ -30,7 +32,7 @@ def main(jf):
     both = bool(a.get('双向'))
     total = n * (1 + (1 if both else 0) + (2 if a.get('第二遍帧') else 0))
     done = 0
-    with torch.autocast(dev, dtype=torch.bfloat16) if dev == 'mps' else torch.no_grad():
+    with torch.autocast(dev, dtype=torch.bfloat16) if amp else torch.no_grad():
         st = pred.init_state(video_path=fdir, offload_video_to_cpu=True)
         h, w = st['video_height'], st['video_width']
         res = np.zeros((n, 1 + max(p['obj'] for p in pr), h, w), np.uint8)

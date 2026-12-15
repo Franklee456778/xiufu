@@ -7,7 +7,11 @@ Homebrew 装的在 /opt/homebrew/bin（Apple 芯片）或 /usr/local/bin（Intel
 """
 import os, shutil, subprocess, sys
 
-EXTRA_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
+from . import plat
+
+EXTRA_DIRS = () if plat.IS_WIN else ('/opt/homebrew/bin', '/usr/local/bin')     # Windows：ffmpeg 由 PATH 或安装包自带（以后打包时定）
+INSTALL_HINT = ('装带 libx265 的完整版 ffmpeg（如 gyan.dev 的 full 版），把它的 bin 文件夹加进 PATH' if plat.IS_WIN
+                else '打开视频修复工具会提示安装，或在终端运行 brew install ffmpeg')
 
 
 def ensure_path():

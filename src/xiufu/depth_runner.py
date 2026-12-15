@@ -73,7 +73,7 @@ def main(jf):
         for b in iter(lambda: f.read(1 << 22), b''): h.update(b)
     if h.hexdigest() != a['权重sha256']:
         sys.exit(f'模型权重不是锁定的 Depth-Anything-V2-Small（sha256 {h.hexdigest()[:12]}…），拒绝运行')
-    dev = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
+    dev = torch.device('mps' if torch.backends.mps.is_available() else 'cuda' if torch.cuda.is_available() else 'cpu')   # Windows 有 N 卡用 cuda
     proc = AutoImageProcessor.from_pretrained(md)
     model = AutoModelForDepthEstimation.from_pretrained(md).to(dev)
     model.eval()

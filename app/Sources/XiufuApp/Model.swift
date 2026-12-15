@@ -324,7 +324,9 @@ struct OpItem: Codable, Equatable {
     var 名字: String
     var 停用: Bool
     var 备注: String?
-    enum CodingKeys: String, CodingKey { case 编号, 种类, 名字, 停用, 备注 }
+    var 换色对象: [RecolorObj]?          // 只有「换色」工序有：界面「修改衣服颜色」读它改颜色
+    enum CodingKeys: String, CodingKey { case 编号, 种类, 名字, 停用, 备注, 参数 }
+    struct Params: Decodable { var 对象: [RecolorObj]? }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         编号 = (try? c.decode(Int.self, forKey: .编号)) ?? 0
@@ -332,8 +334,17 @@ struct OpItem: Codable, Equatable {
         名字 = ((try? c.decodeIfPresent(String.self, forKey: .名字)) ?? nil) ?? 种类
         停用 = ((try? c.decodeIfPresent(Bool.self, forKey: .停用)) ?? nil) ?? false
         备注 = (try? c.decodeIfPresent(String.self, forKey: .备注)) ?? nil
+        换色对象 = 种类 == "换色" ? ((try? c.decodeIfPresent(Params.self, forKey: .参数)) ?? nil)?.对象 : nil
     }
     func encode(to e: Encoder) throws {}
+}
+
+/// 换色工序的一个对象：遮罩引用 +「目标」（视频色调下布料的中位颜色，0–255 sRGB）或「系数」（线性 RGB 每通道乘数，智能体量好填的）
+struct RecolorObj: Codable, Equatable {
+    var 遮罩: String?
+    var 目标: [Double]?
+    var 系数: [Double]?
+    var 扣掉: [String]?
 }
 
 struct AssetItem: Codable, Equatable, Identifiable {

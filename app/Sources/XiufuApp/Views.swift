@@ -1484,6 +1484,7 @@ struct PatchSection: View {
               }
             }
             }
+            RecolorCard(d: d)
             if !(d.工序 ?? []).isEmpty { OpsBox(ops: d.工序 ?? [], assets: d.素材 ?? []) }
             if !store.patches.isEmpty || !(d.工序 ?? []).isEmpty {
                 RenderBox()
@@ -1716,6 +1717,140 @@ struct RegionEditBox: View {
         r[k] = max(0, min(store.N - 1, v)); if r[0] > r[1] { r.swapAt(0, 1) }
         store.regionRange = r
     }
+}
+
+/// 修改衣服颜色：选一份跟好的衣服遮罩（手画遮罩跟踪后的「手画N#遮罩」，或 SAM 2 做的遮罩素材）+ 要改成的颜色
+/// → 加一道「换色」工序（ops/recolor.py：线性光下每通道乘系数，明暗褶皱保留；没有补丁也能只改原片）。
+/// 已有的换色工序在这里直接改颜色（停一下才提交，拖色盘不会每一下都改工程）、删掉。
+struct RecolorCard: View {
+    @Environment(AppStore.self) var store
+    let d: ProjectData
+    @ViewState var maskRef = ""
+    @ViewState var color = Color(.sRGB, red: 0.27, green: 0.45, blue: 0.82)
+
+    /// 原片上的遮罩素材，每个对象一项（名字#对象）
+    var maskRefs: [String] {
+        (d.素材 ?? []).filter { ($0.种类 ?? "遮罩") == "遮罩" && ($0.画面 ?? "原片") == "原片" }
+            .flatMap { a in (a.对象 ?? []).isEmpty ? [a.名字] : (a.对象 ?? []).map { "\(a.名字)#\($0)" } }
+    }
+
+    var body: some View {
+        let refs = maskRefs
+        let ops = (d.工序 ?? []).filter { $0.种类 == "换色" }
+        Card(icon: "paintpalette", title: "修改衣服颜色") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(ops, id: \.编号) { o in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text("#\(o.编号) \(o.名字)").font(.system(size: 12.5)).foregroundStyle(o.停用 ? Theme.text3 : Theme.text2)
+                                .strikethrough(o.停用).lineLimit(1)
+                            Spacer()
+                            Button { Task { await store.cmd("op_remove", ["op": o.编号]) } } label: { Image(systemName: "trash") }
+                                .buttonStyle(DVButtonStyle(kind: .icon)).foregroundStyle(Theme.text2).help("删掉这道改色（可撤销）")
+                        }
+                        ForEach(Array((o.换色对象 ?? []).enumerated()), id: \.offset) { j, ob in
+                            RecolorTargetRow(op: o, j: j, obj: ob)
+                        }
+                    }
+                    .rowTile(false)
+                }
+                if refs.isEmpty {
+                    Text("先把衣服圈出来：左边颜色块用「手画」笔刷涂衣服、点跟踪；或让 Claude 用 SAM 2 做遮罩素材。跟好了这里就能选。").hint()
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: 6) {
+                        Text("衣服遮罩").font(.system(size: 12.5)).foregroundStyle(Theme.text2).fixedSize()
+                        Menu(maskRef.isEmpty ? "选一份" : maskRef) {
+                            ForEach(refs, id: \.self) { r in Button(r) { maskRef = r } }
+                        }.controlSize(.small)
+                    }
+                    HStack(spacing: 6) {
+                        Text("改成").font(.system(size: 12.5)).foregroundStyle(Theme.text2).fixedSize()
+                        ColorPicker("", selection: $color, supportsOpacity: false).labelsHidden()
+                        Text(rgbText(color)).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Theme.text3)
+                        Spacer()
+                    }
+                    Text("颜色按衣服整体的中间调选（色盘里的吸管能吸参考图上的颜色）；亮处、暗处、褶皱跟着原片走。").hint()
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        let ref = maskRef
+                        Task {
+                            let r = await store.cmd("op_add", ["kind": "换色", "name": "修改衣服颜色",
+                                                               "params": ["对象": [["遮罩": ref, "目标": rgb255(color)]]]])
+                            if r != nil { store.status = "加好了「修改衣服颜色」：点工序里的「渲这帧每一步」看这一帧，或出预览整段看" }
+                        }
+                    } label: { Text("加上修改衣服颜色").frame(maxWidth: .infinity) }
+                    .buttonStyle(DVButtonStyle(kind: .primary)).controlSize(.small)
+                    .disabled(maskRef.isEmpty || !refs.contains(maskRef))
+                }
+            }
+            .onAppear { if maskRef.isEmpty || !refs.contains(maskRef) { maskRef = refs.first ?? "" } }
+            .onChange(of: refs) { _, rs in if !rs.contains(maskRef) { maskRef = rs.first ?? "" } }
+        }
+    }
+}
+
+/// 换色工序里一个对象的颜色：改了停 0.4 秒才写进工程（拖色盘时不连发）
+struct RecolorTargetRow: View {
+    @Environment(AppStore.self) var store
+    let op: OpItem
+    let j: Int
+    let obj: RecolorObj
+    @ViewState var color: Color = .gray
+    @ViewState var pending: Task<Void, Never>?
+    @ViewState var loaded = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(obj.遮罩 ?? "遮罩").font(.system(size: 12)).foregroundStyle(Theme.text3).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            if obj.目标 != nil {
+                ColorPicker("", selection: $color, supportsOpacity: false).labelsHidden()
+                Text(rgbText(color)).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Theme.text3)
+            } else {
+                Text("按系数（Claude 量的）").font(.system(size: 11.5)).foregroundStyle(Theme.text3)
+            }
+        }
+        .onAppear { sync() }
+        .onChange(of: obj) { _, _ in sync() }
+        .onChange(of: color) { _, c in
+            guard loaded, let t = obj.目标, rgb255(c) != t.map({ $0.rounded() }) else { return }
+            pending?.cancel()
+            pending = Task {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if Task.isCancelled { return }
+                var objs = op.换色对象 ?? []
+                guard j < objs.count else { return }
+                objs[j].目标 = rgb255(c)
+                await store.cmd("op_set", ["op": op.编号, "params": ["对象": objs.map(recolorJSON)]])
+            }
+        }
+    }
+
+    func sync() {
+        if let t = obj.目标, t.count == 3 {
+            let c = Color(.sRGB, red: t[0] / 255, green: t[1] / 255, blue: t[2] / 255)
+            if rgb255(c) != rgb255(color) { color = c }
+        }
+        loaded = true
+    }
+}
+
+/// Color → 0–255 sRGB 三个整数（换色工序的「目标」）
+func rgb255(_ c: Color) -> [Double] {
+    let n = NSColor(c).usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+    return [n.redComponent, n.greenComponent, n.blueComponent].map { (max(0, min(1, Double($0))) * 255).rounded() }
+}
+
+func rgbText(_ c: Color) -> String { rgb255(c).map { String(Int($0)) }.joined(separator: " / ") }
+
+func recolorJSON(_ o: RecolorObj) -> [String: Any] {
+    var m: [String: Any] = [:]
+    if let v = o.遮罩 { m["遮罩"] = v }
+    if let v = o.目标 { m["目标"] = v }
+    if let v = o.系数 { m["系数"] = v }
+    if let v = o.扣掉, !v.isEmpty { m["扣掉"] = v }
+    return m
 }
 
 /// 工序（0.5）：矩形替换之后按顺序做的处理。这里能看、能开关；加和调参数由 Claude 通过 MCP 做

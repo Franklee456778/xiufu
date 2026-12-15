@@ -234,8 +234,8 @@ final class OverlayView: NSView {
         guard let store, let data = store.data, !store.playing, store.drag == nil else { return }
         let n = store.frame, rev = data.版本
         let ids = data.导出框.flatMap(\.颜色块).filter { $0.遮罩 != nil || $0.isFace }.map(\.编号)
-            .filter { store.masks["\($0)|\(n)"]?.rev != rev }
-        let needBlurTrack = store.inspectorMode == .depth && data.upscale.模糊跟踪?.文件 != nil && store.upscaleBlurMasks[n]?.rev != rev
+            .filter { store.masks["\($0)|\(n)"]?.key != (store.maskKeys[$0] ?? "rev\(rev)") }
+        let needBlurTrack = store.inspectorMode == .depth && data.upscale.模糊跟踪?.文件 != nil && store.upscaleBlurMasks[n]?.key != store.blurMaskKey
         guard !ids.isEmpty || needBlurTrack else { return }
         let w = DispatchWorkItem { [weak self] in
             Task { @MainActor in

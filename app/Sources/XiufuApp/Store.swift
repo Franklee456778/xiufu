@@ -41,6 +41,7 @@ struct Drag: Equatable {
 /// 按遮罩涂 / 手画遮罩某一帧的形状（引擎 /block/mask 给的透明度图），rev = 取的时候工程的版本
 struct MaskImage {
     var rev: Int
+    var key = ""                 // 取的时候这块形状依赖的设置的指纹（maskKeys / blurMaskKey）：对得上就不用重取
     var image: CGImage
     var rect: CGRect             // 原片坐标（裁切）
 }
@@ -115,6 +116,10 @@ final class AppStore {
     }                                    // 笔刷直径（原片像素）
     var hover: CGPoint?                  // 鼠标在画面上的位置（原片坐标，笔刷画圆圈光标用）
     var masks: [String: MaskImage] = [:] // "颜色块|帧" → 形状
+    /// 每个按遮罩涂 / 手画 / 人脸块的形状依赖的设置的指纹（颜色块本身 + 素材登记 + 人脸设置 + 原片）。
+    /// 以前按工程版本号判断，改任何东西（调色、工序、补丁）都让所有块每一帧重取一遍（一帧约 20–70 毫秒引擎时间）；现在只在这些变了才重取
+    var maskKeys: [Int: String] = [:]
+    var blurMaskKey = ""                  // 转深度手涂模糊跟踪遮罩依赖的设置（提升画质.设置.模糊跟踪）的指纹
     var maskTick = 0                     // 取到新形状就 +1（叠加层重画）
     var lastStroke: (rev: Int, block: Int, stroke: Drag)?   // 刚画的一笔：引擎的新形状取回来之前先照这一笔画
     var drag: Drag?
@@ -389,6 +394,7 @@ final class AppStore {
             let v = try JSONSerialization.data(withJSONObject: r["value"] ?? [:])
             let pd = try JSONDecoder().decode(ProjectData.self, from: v)
             player.unload()
+            setMaskKeys(r["value"])
             dir = d; data = pd; selBox = pd.导出框.first?.编号; selBlock = nil; frame = 0; proxy = nil; mediaNote = ""; playingOriginal = false
             justExported = nil; justExportedPaths = nil; justUpscaled = nil; justRendered = nil; samples = nil; layer = .orig; selPatch = 0; untrustedOps = []
             preview = nil; playingPreview = false; outlines = [:]; masks = [:]; lastStroke = nil; lastRegionStroke = nil; regionRange = nil
@@ -429,6 +435,25 @@ final class AppStore {
         }
     }
 
+    /// 从 /project/get 的原始 JSON 算 maskKeys / blurMaskKey（按键排序序列化，原样比较；解码后的结构会丢字段，不用它）
+    func setMaskKeys(_ value: Any?) {
+        guard let v = value as? [String: Any] else { maskKeys = [:]; blurMaskKey = ""; return }
+        func js(_ x: Any?) -> String {
+            guard let x, JSONSerialization.isValidJSONObject([x]),
+                  let d = try? JSONSerialization.data(withJSONObject: [x], options: [.sortedKeys]) else { return "-" }
+            return String(decoding: d, as: UTF8.self)
+        }
+        let shared = js(v["素材"]) + js(v["人脸"]) + js(v["原片"])
+        var keys: [Int: String] = [:]
+        for b in v["导出框"] as? [[String: Any]] ?? [] {
+            for c in b["颜色块"] as? [[String: Any]] ?? [] {
+                if let id = c["编号"] as? Int { keys[id] = js(c) + shared }
+            }
+        }
+        maskKeys = keys
+        blurMaskKey = js(((v["提升画质"] as? [String: Any])?["设置"] as? [String: Any])?["模糊跟踪"])
+    }
+
     func reload() async {
         guard let d = dir else { return }
         do {
@@ -437,15 +462,19 @@ final class AppStore {
             let pd = try JSONDecoder().decode(ProjectData.self, from: v)
             guard pd.版本 >= (data?.版本 ?? -1) else { return }
             let audioChanged = pd.音频 != data?.音频 || pd.音频起点 != data?.音频起点
+            setMaskKeys(r["value"])
             data = pd
             if pd.box(selBox) == nil { selBox = pd.导出框.first?.编号 }
             if pd.block(selBlock) == nil { selBlock = nil }
             if !patches.indices.contains(selPatch) { selPatch = max(0, patches.count - 1) }
             if audioChanged { await loadMedia() }
-            await refreshPlan()
-            await refreshUpscalePlan()
-            await refreshStatus()
-            await refreshFace()
+            // 几项刷新互不依赖（open() 里本来就是一起取的）：一起发，改完一下界面等最慢那一项，而不是四项加起来
+            async let p1: () = refreshPlan()
+            async let p2: () = refreshUpscalePlan()
+            async let p3: () = refreshStatus()
+            async let p4: () = refreshFace()
+            _ = await (p1, p2, p3, p4)
+            guard dir == d else { return }
             loadLatestQC()
             if preview != nil { await loadPreview() }        // 合成设置改了：预览、审核标成旧的
             prefetchMasks()
@@ -1447,11 +1476,12 @@ final class AppStore {
     func fetchUpscaleBlurMask(frame n: Int) async {
         guard let d = dir, let pd = data, pd.upscale.模糊跟踪?.文件 != nil else { return }
         let rev = pd.版本
-        if let m = upscaleBlurMasks[n], m.rev == rev { return }
+        let mk = blurMaskKey
+        if let m = upscaleBlurMasks[n], m.key == mk { return }
         guard let (png, h) = try? await engine.getWithHeaders("/upscale/blur_mask", ["dir": d, "n": "\(n)"]),
               let src = CGImageSourceCreateWithData(png as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
               let cs = h["x-crop"]?.split(separator: ",").compactMap({ Double($0) }), cs.count == 4, dir == d else { return }
-        upscaleBlurMasks[n] = MaskImage(rev: rev, image: img, rect: CGRect(x: cs[0], y: cs[1], width: cs[2], height: cs[3]))
+        upscaleBlurMasks[n] = MaskImage(rev: rev, key: mk, image: img, rect: CGRect(x: cs[0], y: cs[1], width: cs[2], height: cs[3]))
         if n == frame || playing { maskTick += 1 }
     }
 
@@ -1467,13 +1497,15 @@ final class AppStore {
     /// 某块第 n 帧的形状（灰度图 + 裁切），存进 masks
     func fetchMask(block id: Int, frame n: Int) async {
         guard let d = dir, let rev = data?.版本 else { return }
-        let key = "\(id)|\(n)"
-        if let m = masks[key], m.rev == rev { return }
+        let key = "\(id)|\(n)", mk = maskKeys[id] ?? "rev\(rev)"
+        if let m = masks[key], m.key == mk { return }
         guard let (png, h) = try? await engine.getWithHeaders("/block/mask", ["dir": d, "block": "\(id)", "n": "\(n)"]),
               let src = CGImageSourceCreateWithData(png as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
               let cs = h["x-crop"]?.split(separator: ",").compactMap({ Double($0) }), cs.count == 4, dir == d else { return }
-        if masks.count >= 6000 { masks = masks.filter { $0.value.rev == rev } }       // 播放要每一帧都有：留得多，旧版本的先扔
-        masks[key] = MaskImage(rev: rev, image: img, rect: CGRect(x: cs[0], y: cs[1], width: cs[2], height: cs[3]))
+        if masks.count >= 6000 {                                                         // 播放要每一帧都有：留得多，旧设置的先扔
+            masks = masks.filter { k, m in Int(k.split(separator: "|").first ?? "").map { maskKeys[$0] == m.key } ?? false }
+        }
+        masks[key] = MaskImage(rev: rev, key: mk, image: img, rect: CGRect(x: cs[0], y: cs[1], width: cs[2], height: cs[3]))
         if let l = lastStroke, rev >= l.rev { lastStroke = nil }
         if n == frame || playing { maskTick += 1 }
     }

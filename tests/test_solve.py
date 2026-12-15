@@ -82,7 +82,8 @@ def material(tmp_path_factory):
         cmd('box_add', {'orient': '竖', 'rect': [430, 0, 405]})
         b = cmd('block_add', {'box': 1, 'color': '黑', 'rect': [disc_xy(0)[0] - 60, disc_xy(0)[1] - 60, 120, 120], 'frame': 0})['颜色块']
         cmd('key_set', {'block': b, 'frame': N - 1, 'rect': [disc_xy(N - 1)[0] - 60, disc_xy(N - 1)[1] - 60, 120, 120]})
-        j = c.post('/job', json={'dir': pdir, 'type': 'export', 'args': {'box': 1, 'platform': 'Flow'}}).json()
+        # 固定按 10 秒分段（0–239、192–269）：下面的起点 192、重叠 192–239 都按这个算；v0.7.1 起 Flow 默认 ≤8 秒，不写会变成 0–191、144–269
+        j = c.post('/job', json={'dir': pdir, 'type': 'export', 'args': {'box': 1, 'platform': 'Flow', 'max_sec': 10}}).json()
         while j['state'] in ('queued', 'running'): j = c.get(f"/job/{j['id']}/wait", params={'timeout': 30}).json()
         assert j['state'] == 'done', j.get('error')
         rec = c.get('/project/get', params={'dir': pdir, 'path': '导出档案.0'}).json()['value']
@@ -117,6 +118,7 @@ def test_solve_known_geometry(material):
         rep = p['自动']
         assert rep['对齐方式'] == '已知几何' and p['来源导出']['编号'] == rec['编号'] and p['来源导出']['段对应'] == '画面'
         assert not any(s['时间差分不出'] for s in p['来源导出']['段'])
+        assert [s['起帧'] for s in rec['段']] == [0, 192]
         assert [s['起点'] for s in p['段']] == [1, 192]                 # 第 1 段丢了开头 1 帧
         t = rec['变换']; T = np.array([[t['缩放'], 0, t['tx']], [0, t['缩放'], t['ty']], [0, 0, 1]])
         for s, (drop, Ape) in zip(p['段'], m['truth']):

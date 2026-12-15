@@ -40,8 +40,12 @@ def test_tracks_known_paths():
     a, b = m.people
     assert (a['lo'], a['hi']) == (0, N - 1) and (b['lo'], b['hi']) == (0, N - 1)
     fr = np.arange(N)
-    assert np.abs(a['cx'] - (400 + 2 * fr)).max() < 1.0 and np.abs(a['cy'] - 500).max() < 1.0      # 左边那个是 1 号
-    assert np.abs(b['cx'] - 1300)[5:-5].max() < 0.8 and np.abs(b['s'] - 100).max() < 1e-9
+    # 检测框 ±1.5 像素均匀抖动，平滑后最大误差的噪声底约 1.0–1.3（300 组随机种子实测 p95 1.2）；这个种子第 85–94 帧 y 连续偏 −1.2，
+    # 谁也平滑不掉。所以最大误差卡 1.4（抓端点甩出、跳号），平均误差卡 0.5（抓系统性偏差）
+    ex, ey = np.abs(a['cx'] - (400 + 2 * fr)), np.abs(a['cy'] - 500)                                 # 左边那个是 1 号
+    assert ex.max() < 1.4 and ey.max() < 1.4 and ex.mean() < 0.5 and ey.mean() < 0.5, (ex.max(), ey.max(), ex.mean(), ey.mean())
+    eb = np.abs(b['cx'] - 1300)
+    assert eb.max() < 1.4 and eb.mean() < 0.5 and np.abs(b['s'] - 100).max() < 1e-9   # 同上：噪声底；首尾也要贴住
     e = m.ells(10)
     assert len(e) == 2 and abs(e[0][2] - 0.60 * 120) < 1e-6 and abs(e[0][3] - 0.74 * 120) < 1e-6
     assert abs(e[0][1] - (a['cy'][10] - 0.08 * 120)) < 1e-9                                         # 中心上移 0.08 × 脸框宽
@@ -71,7 +75,7 @@ def test_half_face_at_edge_and_auto_exit(side):
     seg = slice(lo + 6, hi - 5)                                     # 首尾平滑窗口以外
     assert np.abs(p['cx'][seg] - xc[seg]).max() < 1.5               # 被裁、外推的帧中心都对
     assert np.abs(p['s'][lo:hi + 1] - FULL).max() < 1e-6            # 尺寸一直是全脸宽，不跟着变小
-    clipped = [n for n in range(N) if det[n] and det[n][0][2] < 0.92 * FULL]
+    clipped = [n for n in range(N) if (b := vision_like(xc[n], 400, W)) and b[2] < 0.92 * FULL]   # 只数这个人（第 0 帧另一个人的框不算）
     assert len(clipped) > 20 and p['被裁'] == len(clipped)
     edge_n = a[0]['帧']
     cx, cy, ea, eb = next(e for e in m.ells(edge_n))

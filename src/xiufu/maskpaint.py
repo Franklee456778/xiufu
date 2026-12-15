@@ -26,9 +26,20 @@ def alpha(arrs, n, sp):
         a = np.asarray(A[min(k, len(A) - 1), j])
         m = a if m is None else np.maximum(m, a)
     m = m > sp['门槛']
-    if sp['补洞']: m = nd.binary_fill_holes(m)
-    if sp['外扩']: m = nd.binary_dilation(m, iterations=sp['外扩'])
-    return nd.gaussian_filter(m.astype(np.float32), sp['羽化']) if sp['羽化'] else m.astype(np.float32)
+    out = np.zeros(m.shape, np.float32)
+    rows, cols = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0))
+    if not len(rows): return out
+    # 只在遮罩外接框外扩一圈的窗口里算（界面每帧取、导出每帧涂都走这里；窗口外全是 0）。和整幅算逐位相同：
+    # 窗口边上至少留 (外扩 + 高斯半径 + 2) 圈 0，补洞（十字连通到边的背景）、十字外扩、高斯（reflect 边界）在窗口里外都一样；
+    # 窗口碰到裁切边时就是裁切边，和原来一样
+    r = int(sp['外扩'] or 0) + (int(4.0 * float(sp['羽化']) + 0.5) if sp['羽化'] else 0) + 2
+    y0, y1 = max(0, rows[0] - r), min(m.shape[0], rows[-1] + 1 + r)
+    x0, x1 = max(0, cols[0] - r), min(m.shape[1], cols[-1] + 1 + r)
+    w = m[y0:y1, x0:x1]
+    if sp['补洞']: w = nd.binary_fill_holes(w)
+    if sp['外扩']: w = nd.binary_dilation(w, iterations=sp['外扩'])
+    out[y0:y1, x0:x1] = nd.gaussian_filter(w.astype(np.float32), sp['羽化']) if sp['羽化'] else w
+    return out
 
 
 def union_bbox(arrs, crop, sp):

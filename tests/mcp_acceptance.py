@@ -4,14 +4,14 @@
 为了能逐字节比，参数照抄第18镜设置单（变换也用设置单里那组手抄的数，测量值只拿来核对）。
 用法：XIUFU_S18=第18镜文件夹 .venv/bin/python tests/mcp_acceptance.py 临时目录
 """
-import asyncio, hashlib, json, os, subprocess, sys
+import asyncio, glob, hashlib, json, os, subprocess, sys
 
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S18 = os.environ.get('XIUFU_S18') or sys.exit('先设环境变量 XIUFU_S18 = 第18镜文件夹（里面有 工具/设置单.py 和 成品/）')
-DELIVERED_MD5 = '0c918d750499fdc7e3e2b134b1115d54'   # 成品/ZB_20260101_18镜改人脸.mp4 的视频数据
+DELIVERED_MD5 = '0c918d750499fdc7e3e2b134b1115d54'   # 成品/ 里交付片的视频数据
 
 
 def check(ok, msg):
@@ -45,7 +45,7 @@ async def main(tmp):
 
             tools = [t.name for t in (await s.list_tools()).tools]
             print('工具：', ', '.join(tools))
-            st = await call('project_create', original=f'{S18}/ZB_20260101_18镜.mp4', dir=proj)
+            st = await call('project_create', original=(glob.glob(f'{S18}/ZB_*_18镜.mp4') or [f'{S18}/没找到 ZB_日期_18镜.mp4'])[0], dir=proj)
             check(st['镜号'] == '18镜' and st['原片']['帧数'] == 409, f'新建工程：镜号 {st["镜号"]}，{st["原片"]["帧数"]} 帧')
             r1 = await call('patch_import', project=proj, files=[f'{S18}/补丁素材/主唱1段补丁.mp4', f'{S18}/补丁素材/主唱2段补丁.mp4'],
                             name='主唱')

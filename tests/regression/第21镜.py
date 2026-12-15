@@ -6,7 +6,7 @@ import glob, hashlib, os, sys
 import numpy as np, cv2
 
 R = os.environ.get('XIUFU_S21') or sys.exit('先设环境变量 XIUFU_S21 = 第21镜文件夹')
-V2 = R + '/ZB_20260103_21镜头_改动V2.mp4'
+V2 = (sorted(glob.glob(R + '/ZB_*_21镜头_*V2.mp4')) or [R + '/没找到 ZB_日期_21镜头_…V2.mp4'])[0]   # 原片（V2）
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H = 1920, 1080
 

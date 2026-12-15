@@ -53,8 +53,15 @@ def next_face_no(folder, shot):
     return max(nos, default=0) + 1
 
 
-def upscale_name(shot, no, seg=None, ext='.mp4', date=None):
-    return f'ZB_{date or today()}_{shot}提升画质{no:02d}{_seg(seg)}{ext}'
+def upscale_tag(route='人头模糊'):
+    if route == '人头模糊': return '深度模糊'
+    if route == '原片': return '原片直切'
+    return '深度视频'
+
+
+def upscale_name(shot, no, seg=None, ext='.mp4', date=None, route='人头模糊'):
+    """转深度素材命名：结尾严格为「深度模糊」（带模糊）或「深度视频」（纯全帧深度），如 ZB_20260107_15镜01_深度模糊.mp4。"""
+    return f'ZB_{date or today()}_{shot}{no:02d}{_seg(seg)}_{upscale_tag(route)}{ext}'
 
 
 def output_name(shot, v, ext='.mp4', date=None):

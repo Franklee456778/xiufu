@@ -2,7 +2,7 @@
 平台规格表（分段、Seedance 平台时长取整、别名）；模糊档换算；深度放大保常数和直线；合成和旧脚本 gen_small_depth_02.py 的公式逐位相同；
 假深度程序 + 假人脸关键点走真引擎任务（人头模糊 / 全帧深度 / 范围 / 超 30 秒分段 / 记录 / 撤销）；补丁范围、整体挪帧、撤销。
 真模型的复现验收（4场02镜）见 README「提升画质」。跑：uv run pytest -q tests/test_upscale.py"""
-import json, os, subprocess
+import json, math, os, subprocess
 
 import numpy as np
 import pytest
@@ -15,10 +15,10 @@ from xiufu import depth, platforms, upscale
 def test_platform_table():
     sp = platforms.seg_plan
     assert sp(0, 553, '24/1', 'H3') == [[0, 553]]
-    assert sp(0, 553, '24/1', 'Flow') == [[0, 240], [192, 432], [384, 553]]          # 和以前 boxes.seg_plan 一样
-    assert sp(0, 720, '24/1', 'Seedance2.5') == [[0, 720]]                          # 正好 30 秒：一段
-    assert sp(0, 768, '24/1', 'SD2.5') == [[0, 720], [672, 768]]                    # 32 秒：0–30、28–32（重叠 2 秒）
-    assert sp(10, 1500, '24/1', 'Seedance 2.5') == [[10, 730], [682, 1402], [1354, 1500]]
+    assert sp(0, 360, '24/1', 'Flow') == [[0, 192], [144, 336], [288, 360]]
+    assert sp(0, 768, '24/1', 'Seedance2.5') == [[0, 768]]                          # 默认整条
+    assert sp(0, 336, '24/1', 'SD2.5', cuts='6') == [[0, 144], [144, 336]]          # 14s 填 6s → 6s + 8s
+    assert sp(0, 336, '24/1', 'Flow', cuts='6') == [[0, 192], [144, 336]]           # Flow 自动留 2s 重叠
     ps = platforms.platform_seconds
     assert ps(552, '24/1', 'SD2.5') == 23 and ps(634, '24/1', 'SD2.5') == 27 and ps(553, '24/1', 'SD2.5') == 24   # 23.0→23、26.4→27
     assert ps(552, '24/1', 'Flow') == 23.0
@@ -154,7 +154,7 @@ def test_engine_upscale(tmp_path, fakes):
         # 人头模糊（Vision）：整条，音频直拷
         r = job({'params': {'模糊σ': 3.0, '羽化σ': 2.0}})
         f = r['文件'][0]
-        assert os.path.basename(f).endswith('_02镜提升画质01.mp4') and os.path.exists(f) and os.path.exists(r['验收图'])
+        assert os.path.basename(f).endswith('_02镜01_深度模糊.mp4') and os.path.exists(f) and os.path.exists(r['验收图'])
         rep = r['报告']
         assert rep['人头']['来源'] == 'Vision' and rep['人头']['Vision 找到的脸'] == 24 and rep['人头']['漏脸帧数'] == 0   # 手上的误检不算
         assert rep['段'][0]['平台时长'] == 1 and rep['音频'] == '原片音轨直拷'
@@ -174,7 +174,7 @@ def test_engine_upscale(tmp_path, fakes):
         r = job({})
         Y, U = _yuv(r['文件'][0], 320, 180)
         assert len(Y) == 16 and np.abs(U.astype(int) - 128).max() <= 1 and r['报告']['音频'].startswith('截取')
-        assert os.path.basename(r['文件'][0]).endswith('提升画质02.mp4')
+        assert os.path.basename(r['文件'][0]).endswith('_02镜02_深度视频.mp4')
         cmd('undo', {})
         P = server.E.open(pdir)
         assert '提升画质' not in P.data or not P.data['提升画质'].get('设置') and len(P.data['提升画质记录']) == 2   # 记录不随撤销回退
@@ -236,21 +236,34 @@ def test_engine_upscale_whole_head(tmp_path, fakes):
 
 
 def test_engine_upscale_long_splits(tmp_path, fakes):
-    """32 秒 > Seedance 单条 30 秒：两段 0–720、672–768，各自带自己那段音频。"""
+    """手动切分时间点 + 严格验证转深度命名结尾为「深度视频」与「深度模糊」，并验证画笔手涂模糊保护区。"""
     from fastapi.testclient import TestClient
     from xiufu import server
     d = tmp_path / '第03镜'; d.mkdir()
-    orig = _clip(str(d / 'src.mp4'), 32, '64x36')
+    orig = _clip(str(d / 'src.mp4'), 14, '64x36')
     server.E = server.Engine()
     with TestClient(server.app) as cl:
         pdir = cl.post('/project/create', json={'original': orig, 'dir': str(tmp_path / '修复工程'), 'shot': '03镜'}).json()['工程']
-        j = cl.post('/job', json={'dir': pdir, 'type': 'upscale', 'source': 'Claude', 'args': {'params': {'路线': '全帧深度'}}}).json()
+        j = cl.post('/job', json={'dir': pdir, 'type': 'upscale', 'source': 'Claude',
+                                  'args': {'params': {'路线': '全帧深度', '切分点': '6'}}}).json()
         while j['state'] in ('queued', 'running'): j = cl.get(f"/job/{j['id']}/wait", params={'timeout': 30}).json()
         assert j['state'] == 'done', j.get('error')
         fs = j['result']['文件']
-        assert [os.path.basename(f)[-9:] for f in fs] == ['画质01_1.mp4'[-9:], '画质01_2.mp4'[-9:]]
-        assert [len(_yuv(f, 64, 36)[0]) for f in fs] == [720, 96]
-        assert [s['平台时长'] for s in j['result']['报告']['段']] == [30, 4]
+        assert [os.path.splitext(os.path.basename(f))[0][-4:] for f in fs] == ['深度视频', '深度视频']
+        assert [os.path.basename(f).endswith('_1_深度视频.mp4') for f in fs] == [True, False]
+        assert [len(_yuv(f, 64, 36)[0]) for f in fs] == [144, 192]   # 14s 填 6s → 第 1 段 6s (144 帧)、第 2 段 8s (192 帧)
+        assert [s['平台时长'] for s in j['result']['报告']['段']] == [6, 8]
+
+        # 画笔手涂模糊区 + 人头模糊路线 → 文件名结尾严格为「深度模糊」
+        r_st = cl.post('/cmd', json={'dir': pdir, 'cmd': 'upscale_stroke_add',
+                                     'args': {'stroke': {'粗': 12, '擦': False, '点': [[10, 10], [30, 20]]}}, 'source': 'Peter'})
+        assert r_st.status_code == 200 and r_st.json()['笔数'] == 1
+        j2 = cl.post('/job', json={'dir': pdir, 'type': 'upscale', 'source': 'Peter',
+                                   'args': {'params': {'路线': '人头模糊', '范围': [0, 23]}}}).json()
+        while j2['state'] in ('queued', 'running'): j2 = cl.get(f"/job/{j2['id']}/wait", params={'timeout': 30}).json()
+        assert j2['state'] == 'done', j2.get('error')
+        f_blur = j2['result']['文件'][0]
+        assert os.path.splitext(os.path.basename(f_blur))[0].endswith('深度模糊')
 
 
 # ---------- 补丁时间 ----------
@@ -278,3 +291,134 @@ def test_patch_range(tmp_path):
         assert P.data['补丁'][0]['范围'] == [12, 30] and P.data['补丁'][0]['段'][0]['起点'] == 10
         r = E.cmd(pdir, 'patch_range', {'patch': 0, 'clear': True}, 'Peter')
         assert r['范围'] is None
+
+
+def test_upscale_blur_stroke_tracking(tmp_path):
+    """转深度手涂模糊选区逐帧跟踪：画一个移动方块，在第 0 帧手涂后跑 upscale_blur_track，验证遮罩跟着方块移动，并可取 /upscale/blur_mask 预览。"""
+    from fastapi.testclient import TestClient
+    from xiufu import server
+    d = tmp_path / '第05镜'; d.mkdir()
+    orig = str(d / 'moving.mp4')
+    W, H, N = 160, 96, 16
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', '24',
+                          '-i', '-', '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p', orig], stdin=subprocess.PIPE)
+    for n in range(N):
+        img = np.full((H, W, 3), 30, np.uint8)
+        # 带内部棋盘纹理的移动块，每帧向右移动 3 像素
+        x0 = 20 + n * 3
+        y0 = 24
+        block = img[y0:y0 + 36, x0:x0 + 36]
+        block[:] = 210
+        block[::6, :] = 60
+        block[:, ::6] = 80
+        p.stdin.write(img.tobytes())
+    p.stdin.close()
+    assert p.wait() == 0
+
+    server.E = server.Engine()
+    with TestClient(server.app) as cl:
+        pdir = cl.post('/project/create', json={'original': orig, 'dir': str(tmp_path / '修复工程'), 'shot': '05镜'}).json()['工程']
+        r = cl.post('/cmd', json={'dir': pdir, 'cmd': 'upscale_stroke_add',
+                                  'args': {'frame': 0, 'stroke': {'粗': 26, '擦': False, '点': [[38, 42]]}}, 'source': 'Peter'})
+        assert r.status_code == 200 and r.json()['笔数'] == 1
+        j = cl.post('/job', json={'dir': pdir, 'type': 'upscale_blur_track', 'source': 'Peter', 'args': {'model': '光流'}}).json()
+        while j['state'] in ('queued', 'running'):
+            j = cl.get(f"/job/{j['id']}/wait", params={'timeout': 20}).json()
+        assert j['state'] == 'done', j.get('error')
+        # 核对第 0 帧与第 12 帧的跟踪遮罩重心确实向右移动了
+        r0 = cl.get('/upscale/blur_mask', params={'dir': pdir, 'n': 0})
+        r12 = cl.get('/upscale/blur_mask', params={'dir': pdir, 'n': 12})
+        assert r0.status_code == 200 and r12.status_code == 200 and 'x-crop' in r12.headers
+        m0 = cv2.imdecode(np.frombuffer(r0.content, np.uint8), cv2.IMREAD_GRAYSCALE)
+        m12 = cv2.imdecode(np.frombuffer(r12.content, np.uint8), cv2.IMREAD_GRAYSCALE)
+        cx0 = float(np.nonzero(m0 >= 128)[1].mean())
+        cx12 = float(np.nonzero(m12 >= 128)[1].mean())
+        assert cx12 - cx0 >= 22.0, f'期望向右移动约 36px，实际仅移动 {cx12 - cx0:.1f}px'
+        # 清空时一并清掉跟踪缓存记录
+        rc = cl.post('/cmd', json={'dir': pdir, 'cmd': 'upscale_stroke_clear', 'args': {}, 'source': 'Peter'})
+        assert rc.status_code == 200
+        P = server.E.open(pdir)
+        assert not (P.data.get('提升画质') or {}).get('设置', {}).get('模糊跟踪')
+    for P in server.E.projects.values(): P.close()
+
+
+def _textured_clip(path, W, H, N, motion):
+    """带纹理的椭圆物体在带纹理的背景上运动（motion(n) -> (cx, cy, 角度, 缩放)），返回每帧物体上手涂那一块的真实位置。"""
+    rng = np.random.default_rng(7)
+    def tex(h, w, seed, s):
+        t = np.random.default_rng(seed).random((h // s + 2, w // s + 2)).astype(np.float32)
+        return np.clip(cv2.GaussianBlur(cv2.resize(t, (w, h), interpolation=cv2.INTER_CUBIC), (0, 0), 1.2) * 255, 0, 255).astype(np.uint8)
+    bg = cv2.merge([tex(H, W, 2, 6), tex(H, W, 3, 6), tex(H, W, 4, 6)])
+    obj = cv2.merge([tex(200, 200, 5, 4), tex(200, 200, 6, 4) // 2, tex(200, 200, 7, 4)])
+    om = np.zeros((200, 200), np.uint8); cv2.ellipse(om, (100, 100), (95, 75), 0, 0, 360, 255, -1)
+    pm = np.zeros((200, 200), np.uint8); cv2.ellipse(pm, (75, 80), (28, 18), 0, 0, 360, 255, -1); cv2.circle(pm, (130, 125), 15, 255, -1)
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{W}x{H}', '-r', '24', '-i', '-',
+                          '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', path], stdin=subprocess.PIPE)
+    gts = []
+    for n in range(N):
+        cx, cy, ang, sc = motion(n)
+        M = cv2.getRotationMatrix2D((100, 100), ang, sc); M[0, 2] += cx - 100; M[1, 2] += cy - 100
+        f = bg.copy(); m = cv2.warpAffine(om, M, (W, H)) > 127; f[m] = cv2.warpAffine(obj, M, (W, H))[m]
+        f = np.clip(f.astype(np.int16) + rng.normal(0, 3, f.shape).astype(np.int16), 0, 255).astype(np.uint8)
+        p.stdin.write(f.tobytes()); gts.append(cv2.warpAffine(pm, M, (W, H)) > 127)
+    p.stdin.close(); assert p.wait() == 0
+    return gts
+
+
+def _strokes_of(mask, frame):
+    ys, xs = np.nonzero(cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)))
+    return [{'粗': 10.0, '擦': False, '点': [[float(x), float(y)] for x, y in zip(xs[::23], ys[::23])], '帧': frame}]
+
+
+def _ious(r, gts, W, H):
+    arr = np.load(r['文件']); x, y, w, h = r['裁切']; out = []
+    for n, g in enumerate(gts):
+        m = np.zeros((H, W), bool); m[y:y + h, x:x + w] = arr[n, 0] > 127
+        out.append((m & g).sum() / max((m | g).sum(), 1))
+    return np.array(out)
+
+
+@pytest.mark.parametrize('kind', ['平移旋转缩放', '中间帧涂往两头跟'])
+def test_blur_track_follows_painted_shape(tmp_path, kind):
+    """转深度手涂区跟踪：物体边走边转边缩放，手涂物体上两小块（不是整个物体），全段每帧都要贴着手涂的那两块走，不漂。"""
+    W, H, N = 640, 360, 72
+    f = str(tmp_path / 'm.mp4')
+    gts = _textured_clip(f, W, H, N, lambda n: (150 + 4.5 * n, 180 + 30 * math.sin(n / 12), 0.4 * n, 0.85 + 0.004 * n))
+    kf = 0 if kind == '平移旋转缩放' else N // 2
+    r = upscale.track_blur({'原片': f, '宽': W, '高': H, '帧数': N, '色彩': upscale.color_of(f), '笔画': _strokes_of(gts[kf], kf),
+                            '输出': str(tmp_path / 't.npy'), '入点': 0}, say=lambda s: None)
+    iou = _ious(r, gts, W, H)
+    assert r['方法'] == upscale.BLUR_TRACK_METHOD and r['提示帧'] == [kf]
+    assert iou[kf] > 0.6                         # 涂的那帧本身（测试里用稀疏笔点模拟手涂，边缘不齐）
+    assert iou.min() > iou[kf] - 0.08, f'跟丢了：最差帧 {int(iou.argmin())} IoU {iou.min():.2f}（涂的那帧 {iou[kf]:.2f}）'
+
+
+def test_blur_track_correction_on_later_frame(tmp_path):
+    """后面某帧补涂/擦 = 在跟过去的形状上修正：第 0 帧涂一块，第 40 帧把它擦掉、改涂另一处，40 帧以后跟的是新涂的那处。"""
+    W, H, N = 640, 360, 60
+    f = str(tmp_path / 'm.mp4')
+    gts = _textured_clip(f, W, H, N, lambda n: (150 + 5 * n, 180, 0, 1.0))
+    st = _strokes_of(gts[0], 0)
+    st.append({'粗': 400.0, '擦': True, '点': [[float(x), float(y)] for x in range(0, W, 80) for y in range(0, H, 80)], '帧': 40})
+    other = np.zeros((H, W), bool); cx = 150 + 5 * 40; other[160:200, cx - 90:cx - 60] = True      # 物体左边缘的一条
+    st += _strokes_of(other, 40)
+    r = upscale.track_blur({'原片': f, '宽': W, '高': H, '帧数': N, '色彩': upscale.color_of(f), '笔画': st,
+                            '输出': str(tmp_path / 't.npy'), '入点': 0}, say=lambda s: None)
+    assert r['提示帧'] == [0, 40]
+    arr = np.load(r['文件']); x, y, w, h = r['裁切']
+    def mask(n):
+        m = np.zeros((H, W), bool); m[y:y + h, x:x + w] = arr[n, 0] > 127; return m
+    assert (mask(5) & gts[5]).sum() / max(gts[5].sum(), 1) > 0.7          # 前段跟第 0 帧涂的
+    m55 = mask(55); exp = np.roll(other, 75, axis=1)                         # 新涂的一条跟着物体右移 15 帧 × 5px
+    assert (m55 & exp).sum() / max((m55 | exp).sum(), 1) > 0.6
+    assert (m55 & gts[55]).sum() < 0.1 * gts[55].sum()                       # 擦掉的那块不再出现
+
+
+def test_old_blur_track_marked_stale():
+    """老算法（光流跟踪 / SAM）跟出来的结果算过期：界面提示重跟，出片时不会拿来用。"""
+    s = upscale.merged({'路线': '人头模糊', '模糊笔画': [{'粗': 10, '擦': False, '点': [[5, 5]], '帧': 0}]})
+    fp = upscale.blur_strokes_hash(upscale.check(dict(s), 64, 64, 10)[0]['模糊笔画'])
+    s['模糊跟踪'] = {'文件': 'x.npy', '裁切': [0, 0, 8, 8], '指纹': fp, '方法': '光流跟踪'}
+    assert upscale.check(dict(s), 64, 64, 10)[1]['模糊已跟踪'] is False
+    s['模糊跟踪']['方法'] = upscale.BLUR_TRACK_METHOD
+    assert upscale.check(dict(s), 64, 64, 10)[1]['模糊已跟踪'] is True

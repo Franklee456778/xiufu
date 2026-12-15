@@ -57,14 +57,35 @@ def _luma(a): return a @ np.float32([0.2126, 0.7152, 0.0722])
 def test_seg_plan():
     sp = boxes.seg_plan
     assert sp(0, 360, '24/1', 'H3') == [[0, 360]]
-    assert sp(0, 360, '24/1', 'Flow') == [[0, 240], [192, 360]]           # 15 秒 → 0–10、8–15
-    assert sp(0, 240, '24/1', 'Flow') == [[0, 240]]                        # 正好 10 秒：一段
-    assert sp(0, 241, '24/1', 'Flow') == [[0, 240], [192, 241]]            # 10.04 秒：照规则两段，最后一段不补
-    assert sp(0, 553, '24/1', 'Flow') == [[0, 240], [192, 432], [384, 553]]
-    assert sp(0, 600, '24000/1001', 'Flow') == [[0, 239], [191, 430], [382, 600]]   # 23.976：10 秒向下取整 239 帧，2 秒 48 帧
-    assert sp(100, 400, '25/1', 'Flow') == [[100, 350], [300, 400]]
+    assert sp(0, 768, '24/1', 'SD2.5') == [[0, 768]]                        # H3 与 SD2.5 默认整条
+    assert sp(0, 360, '24/1', 'Flow') == [[0, 192], [144, 336], [288, 360]] # Flow 默认 ≤8 秒（重叠 2 秒）
+    assert sp(0, 192, '24/1', 'Flow') == [[0, 192]]                         # 正好 8 秒：一段
+    assert sp(0, 193, '24/1', 'Flow') == [[0, 192], [144, 193]]             # 8.04 秒：两段
+    # 手动切分时间点：14 秒（336 帧 @24fps）输入 6 秒 → H3/SD2.5 第 1 段 6 秒（0–144）、第 2 段 8 秒（144–336）
+    assert sp(0, 336, '24/1', 'H3', cuts='6') == [[0, 144], [144, 336]]
+    assert sp(0, 336, '24/1', 'SD2.5', cuts='6') == [[0, 144], [144, 336]]
+    assert sp(0, 480, '24/1', 'SD2.5', cuts='6, 14') == [[0, 144], [144, 336], [336, 480]]
+    # Flow 下手动填 6 秒：自动向短段一侧补齐 2 秒平滑剪辑重叠（两段均 ≤8 秒且含 2 秒重叠 144–192）
+    assert sp(0, 336, '24/1', 'Flow', cuts='6') == [[0, 192], [144, 336]]
+    assert sp(0, 480, '24/1', 'Flow', cuts='6, 14') == [[0, 192], [144, 336], [288, 480]]
+    assert sp(0, 600, '24/1', 'Flow', max_sec=0) == [[0, 600]]              # 整条不切
+    assert sp(0, 360, '24/1', 'Flow', max_sec=10) == [[0, 240], [192, 360]]
+    with pytest.raises(ValueError): sp(0, 100, '24/1', 'Flow', max_sec=0.5)
+    with pytest.raises(ValueError): sp(0, 100, '24/1', 'H3', cuts='99')
     with pytest.raises(ValueError): sp(0, 10, '24/1', 'Veo')
     with pytest.raises(ValueError): sp(5, 5, '24/1', 'H3')
+
+
+def test_recognize_procrustes_edge_alignment():
+    """ECC 存在轻微错切时，to_original 4 自由度相似变换投影保持画幅中心与边缘对齐，不会绕 (0,0) 把边缘偏出 1–4 像素。"""
+    from xiufu import recognize
+    rec = {'变换': {'缩放': 0.5, '旋转': 0.0, 'tx': 499.75, 'ty': 99.75}, '输出尺寸': [1080, 1920]}
+    Ape = np.array([[1.0, 0.002, -0.002 * 960.0], [0.0, 1.0, 0.0]])
+    tf, _ = recognize.to_original(Ape, rec, 1080, 1920)
+    a = np.deg2rad(tf['旋转']); c, s = tf['缩放'] * np.cos(a), tf['缩放'] * np.sin(a)
+    cx, cy = 539.5, 959.5
+    ox, oy = c * cx - s * cy + tf['tx'], s * cx + c * cy + tf['ty']
+    assert abs(ox - (499.75 + 0.5 * cx)) < 0.01 and abs(oy - (99.75 + 0.5 * cy)) < 0.01
 
 
 def test_norm_box_and_scale():
@@ -200,7 +221,8 @@ def test_grab_matches_full_decode(tmp_path):
 # ---------- 导出（端到端，worker 用的同一个函数） ----------
 def _export(P, box, platform, **kw):
     from xiufu import export
-    a = export.job_args(P, box, platform, kw.get('in_frame'), kw.get('out_frame'), kw.get('bitrate'))
+    a = export.job_args(P, box, platform, kw.get('in_frame'), kw.get('out_frame'), kw.get('bitrate'),
+                        kw.get('max_sec'), kw.get('cuts'))
     outs = [os.path.join(P.dir, '导出', f'.t_{platform}_{k}.mp4') for k in range(len(a['段']))]
     r = export.run(a, outs, say=lambda s: None)
     return a, r
@@ -224,7 +246,7 @@ def test_export_flow_end_to_end(tmp_path, orig15):
     P.apply('key_set', {'block': b1, 'frame': 0})
     P.apply('key_set', {'block': b1, 'frame': 300, 'rect': [1100, 900, 100, 150]})
     P.apply('block_add', {'box': 1, 'color': '红', 'rect': [720, 1100, 200, 100]})
-    a, r = _export(P, 1, 'Flow')
+    a, r = _export(P, 1, 'Flow', max_sec=10)
     assert a['段'] == [[0, 240], [192, 360]] and a['警告'] == []
     s1, s2 = r['段']
     blocks = P.get('导出框')[0]['颜色块']
@@ -275,7 +297,7 @@ def test_export_h3_downscale_no_audio_and_inout(tmp_path):
     P.apply('box_set', {'box': 1, 'in_frame': 5, 'out_frame': 40})
     from xiufu import export
     pl = export.plan(P, 1, 'H3')
-    assert pl['段'] == [{'段': 1, '起帧': 5, '止帧': 40, '帧数': 36, '起秒': round(5 / 24, 4), '时长': 1.5}]
+    assert pl['段'] == [{'段': 1, '起帧': 5, '止帧': 40, '帧数': 36, '起秒': round(5 / 24, 4), '时长': 1.5, '平台时长': 1.5}]
     assert any('无声' in w for w in pl['警告']) and any('没有颜色块' in w for w in pl['警告'])
     a, r = _export(P, 1, 'H3')
     j = _ffprobe(r['段'][0]['文件'])
@@ -324,7 +346,7 @@ def test_server_export_job_events_and_naming(engine, tmp_path, orig15):
             else: assert e['type'] in ('progress', 'project')
         assert [e['state'] for e in seen][0] == 'queued'
     plan = c.get('/export/plan', params={'dir': pdir, 'box': 1, 'platform': 'Flow', 'out_frame': 299}).json()
-    assert [(s['起帧'], s['止帧']) for s in plan['段']] == [(0, 239), (192, 299)]
+    assert [(s['起帧'], s['止帧']) for s in plan['段']] == [(0, 191), (144, 299)]
     bad = c.post('/job', json={'dir': pdir, 'type': 'export', 'args': {'box': 9, 'platform': 'Flow'}})
     assert bad.status_code == 400 and '没有编号 9' in bad.json()['detail']
     j = c.post('/job', json={'dir': pdir, 'type': 'export', 'args': {'box': 1, 'platform': 'Flow', 'out_frame': 299}}).json()
@@ -338,8 +360,8 @@ def test_server_export_job_events_and_naming(engine, tmp_path, orig15):
     assert os.path.basename(j2['result']['文件'][0]) == f'ZB_{today}_15镜导出03.mp4'
     rec = c.get('/project/get', params={'dir': pdir, 'path': '导出档案'}).json()['value'][1:]
     assert [r['编号'] for r in rec] == [2, 3] and rec[0]['平台'] == 'Flow' and rec[0]['来源'] == 'Peter'
-    assert rec[0]['变换'] == boxes.export_transform([0, 0, 405, 720], '竖') and rec[0]['段'][1]['起帧'] == 192
-    assert rec[0]['段'][1]['音频']['起秒'] == 8.0 and rec[0]['音频']['来源'] == '原片'
+    assert rec[0]['变换'] == boxes.export_transform([0, 0, 405, 720], '竖') and rec[0]['段'][1]['起帧'] == 144
+    assert rec[0]['段'][1]['音频']['起秒'] == 6.0 and rec[0]['音频']['来源'] == '原片'
     assert not [f for f in os.listdir(os.path.join(pdir, '导出')) if f.startswith('.tmp')]
     png = c.get('/frame', params={'dir': pdir, 'layer': 'export', 'n': 200, 'patch': 2, 'seg': 1, 'max_side': 0})
     assert png.status_code == 200 and cv2.imdecode(np.frombuffer(png.content, np.uint8), 1).shape == (1920, 1080, 3)

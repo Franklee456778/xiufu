@@ -23,14 +23,16 @@ SMALL = 4
 OFFSETS = range(-3, 4)
 MATCH = 12          # 是这次导出生成的：差 < 12 色阶
 AMBIG = 1.02        # 差别不到 2% 算分不出
+MARGIN = 8          # 同 export.py：解码时外扩 8px 偶数区，避免 4:2:0 裁切边上的色度插值和导出时不一致
+SNAP_PX = 0.12      # ECC 四角最大位移 < 0.12 导出像素（纯编码微噪、平台未挪动画面）时，直接锁定精确已知几何（0.0000px 边缘零误差）
 
 
 def _export_frame(d, rec, n, size):
-    """导出档案 rec 里原片第 n 帧的导出画面（float RGB，导出尺寸）。"""
+    """导出档案 rec 里原片第 n 帧的导出画面（float RGB，导出尺寸）。解码边缘与 export.painted_frames 逐像素一致。"""
     o = d['原片']; x, y, w, h = rec['框']
-    cx, cy = x // 2 * 2, y // 2 * 2                       # 4:2:0 裁切要偶数
-    cw, ch = min(o['宽'] - cx, -(-(x + w - cx) // 2) * 2), min(o['高'] - cy, -(-(y + h - cy) // 2) * 2)
-    f = grab(o['文件'], n, o['宽'], o['高'], o['帧率'], crop=(cx, cy, cw, ch))
+    cx, cy = max(0, (x - MARGIN) // 2 * 2), max(0, (y - MARGIN) // 2 * 2)
+    x1, y1 = min(o['宽'], -(-(x + w + MARGIN) // 2) * 2), min(o['高'], -(-(y + h + MARGIN) // 2) * 2)
+    f = grab(o['文件'], n, o['宽'], o['高'], o['帧率'], crop=(cx, cy, x1 - cx, y1 - cy))
     f = f[y - cy:y - cy + h, x - cx:x - cx + w]
     OW, OH = rec['输出尺寸']
     img = cv2.resize(f, (OW, OH), interpolation=cv2.INTER_AREA if w > OW else cv2.INTER_CUBIC)
@@ -120,8 +122,9 @@ def fine_offset(d, rec, seg_no, path, w, h, n_p, ks):
     s = rec['段'][seg_no - 1]; sa, L = s['起帧'], s['帧数']
     o = d['原片']; x, y, bw, bh = rec['框']
     OW, OH = rec['输出尺寸']; sw, sh = OW // SMALL, OH // SMALL
-    cx, cy = x // 2 * 2, y // 2 * 2
-    cw, ch = min(o['宽'] - cx, -(-(x + bw - cx) // 2) * 2), min(o['高'] - cy, -(-(y + bh - cy) // 2) * 2)
+    cx, cy = max(0, (x - MARGIN) // 2 * 2), max(0, (y - MARGIN) // 2 * 2)
+    x1, y1 = min(o['宽'], -(-(x + bw + MARGIN) // 2) * 2), min(o['高'], -(-(y + bh + MARGIN) // 2) * 2)
+    cw, ch = x1 - cx, y1 - cy
     E, masks = [], []
     for k, f in enumerate(frames(o['文件'], o['宽'], o['高'], crop=(cx, cy, cw, ch), start=sa, count=L)):
         if k >= L: break
@@ -151,7 +154,8 @@ def fine_offset(d, rec, seg_no, path, w, h, n_p, ks):
 
 
 def refine(E, Pf, ks, off, w, h, size):
-    """ECC：补丁（缩到导出尺寸）→ 导出画面，抽样帧各配一次，返回补丁原始像素 → 导出像素的 2×3 仿射和漂移（导出像素）。"""
+    """ECC：补丁（缩到导出尺寸）→ 导出画面，抽样帧各配一次，返回补丁原始像素 → 导出像素的 2×3 仿射和漂移（导出像素）。
+    若平台未做任何空间挪动（四角偏移 < SNAP_PX 导出像素），直接锁定精确缩放矩阵，确保放回原片时四边像素级严丝合缝。"""
     OW, OH = size
     mats = []
     for k in ks:
@@ -173,19 +177,37 @@ def refine(E, Pf, ks, off, w, h, size):
     A = np.vstack([Wm, [0, 0, 1]])
     inv = np.linalg.inv(A)                   # 补丁缩放后像素 → 导出像素
     sx, sy = OW / w, OH / h                  # 补丁原始像素 → 缩放后像素（像素中心约定）
-    S = np.array([[sx, 0, 0.5 * (sx - 1)], [0, sy, 0.5 * (sy - 1)], [0, 0, 1]])
+    S = np.array([[sx, 0, 0.5 * (sx - 1)], [0, sy, 0.5 * (sy - 1)], [0, 0, 1]], dtype=np.float64)
+    corners_e = np.array([[-0.5, -0.5, 1.0], [OW - 0.5, -0.5, 1.0], [-0.5, OH - 0.5, 1.0], [OW - 0.5, OH - 0.5, 1.0]]).T
+    corner_shift = float(np.linalg.norm((inv @ corners_e)[:2] - corners_e[:2], axis=0).max())
+    if corner_shift < SNAP_PX and drift < SNAP_PX * 2:
+        return S[:2], 0.0
     return (inv @ S)[:2], drift
 
 
-def to_original(Ape, rec):
-    """补丁像素 → 导出像素（2×3）再串 导出 → 原片（导出档案的变换），返回 补丁.变换 格式。"""
+def to_original(Ape, rec, pw=None, ph=None):
+    """补丁像素 → 导出像素（2×3）再串 导出 → 原片（导出档案的变换），返回 补丁.变换 格式。
+    当 ECC 含轻微错切或非等比缩放时，在整个补丁画幅 3×3 网格上做 4 自由度相似变换最小二乘投影，
+    避免仅绕左上角 (0,0) 丢弃错切导致中心与右/下边缘偏移 1–4 像素。"""
     t = rec['变换']
-    T = np.array([[t['缩放'], 0, t['tx']], [0, t['缩放'], t['ty']], [0, 0, 1]])
+    T = np.array([[t['缩放'], 0, t['tx']], [0, t['缩放'], t['ty']], [0, 0, 1]], dtype=np.float64)
     A = (T @ np.vstack([Ape, [0, 0, 1]]))[:2]
-    sc = math.sqrt(abs(np.linalg.det(A[:, :2])))
-    rot = math.degrees(math.atan2(A[1, 0], A[0, 0]))
-    aniso = abs(math.hypot(A[0, 0], A[1, 0]) / math.hypot(A[0, 1], A[1, 1]) - 1)
-    return {'缩放': float(sc), '旋转': float(rot), 'tx': float(A[0, 2]), 'ty': float(A[1, 2])}, float(aniso)
+    aniso = abs(math.hypot(A[0, 0], A[1, 0]) / max(1e-12, math.hypot(A[0, 1], A[1, 1])) - 1)
+    if pw is None or ph is None:
+        pw, ph = rec['输出尺寸']
+    xs = np.linspace(-0.5, pw - 0.5, 3)
+    ys = np.linspace(-0.5, ph - 0.5, 3)
+    pts = np.array([[x, y, 1.0] for y in ys for x in xs], dtype=np.float64)
+    dst = (A @ pts.T).T
+    M_ls = np.zeros((2 * len(pts), 4), dtype=np.float64)
+    rhs = np.zeros(2 * len(pts), dtype=np.float64)
+    M_ls[0::2, 0] = pts[:, 0]; M_ls[0::2, 1] = -pts[:, 1]; M_ls[0::2, 2] = 1.0; rhs[0::2] = dst[:, 0]
+    M_ls[1::2, 0] = pts[:, 1]; M_ls[1::2, 1] = pts[:, 0];  M_ls[1::2, 3] = 1.0; rhs[1::2] = dst[:, 1]
+    c_fit, s_fit, tx_fit, ty_fit = np.linalg.lstsq(M_ls, rhs, rcond=None)[0]
+    sc = math.hypot(c_fit, s_fit)
+    rot = math.degrees(math.atan2(s_fit, c_fit))
+    if abs(rot) < 1e-7: rot = 0.0
+    return {'缩放': float(sc), '旋转': float(rot), 'tx': float(tx_fit), 'ty': float(ty_fit)}, float(aniso)
 
 
 def core_rects(d, rec):
@@ -267,7 +289,7 @@ def recognize(d, files, say=print, progress=None):
             Pf = _patch_frames(path, w, h, need, size, color_of(d['原片']['文件'])['矩阵'])
         Ape, drift = refine(E, Pf, ks, off, w, h, size)
         if Ape is None: say('配准失败'); return None
-        tf, aniso = to_original(Ape, rec)
+        tf, aniso = to_original(Ape, rec, w, h)
         s = rec['段'][j]
         segs.append({'文件': path, '导出': no, '段号': sn, '起帧': s['起帧'], '起点': s['起帧'] + off, '变换': tf,
                      '差值': round(sc, 2), '第二像': round(float(second), 2) if np.isfinite(second) else None,

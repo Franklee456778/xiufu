@@ -41,17 +41,20 @@ def audio_source(d):
     return None
 
 
-def job_args(P, box, platform, in_frame=None, out_frame=None, bitrate=None):
+def job_args(P, box, platform, in_frame=None, out_frame=None, bitrate=None, max_sec=None, cuts=None):
     """检查并整理出导出任务要的全部参数（交给 worker 的只有这些，不再读工程）。"""
     d = P.data
     b = P._box(d, box)
-    try: platform = platforms.name_of(platform)
+    try:
+        platform = platforms.name_of(platform)
+        ms = platforms.norm_max_sec(max_sec)
+        cs = platforms.norm_cuts(cuts)
     except ValueError as e: raise ExportError(str(e))
     N = d['原片']['帧数']; fps = d['原片']['帧率']; F = boxes.fps_fraction(fps)
     a = in_frame if in_frame is not None else (b['入点'] if b['入点'] is not None else 0)
     last = out_frame if out_frame is not None else (b['出点'] if b['出点'] is not None else N - 1)
     if not (0 <= a <= last < N): raise ExportError(f'导出范围 {a}–{last} 不在原片 0–{N - 1} 里')
-    segs = boxes.seg_plan(a, last + 1, fps, platform)
+    segs = boxes.seg_plan(a, last + 1, fps, platform, max_sec=ms, cuts=cs)
     enc = dict(d.get('导出设置') or {})
     if bitrate: enc['码率'] = str(bitrate)
     warn = []
@@ -79,29 +82,31 @@ def job_args(P, box, platform, in_frame=None, out_frame=None, bitrate=None):
             if not handmask.tracked(c): warn.append(f'颜色块 {c["编号"]}（手画遮罩）还没跟踪：每帧都涂画的那个形状，不跟着人动')
             elif handmask.stale(c): warn.append(f'颜色块 {c["编号"]}（手画遮罩）跟踪后又改过笔画：导出用的还是上次的跟踪结果，要用新的先重新跟踪')
     faces = None                      # 人脸涂绿的颜色块：每帧的椭圆
-    if any(c.get('人脸') for c in b['颜色块']):
+    if any(c.get('人脸') not in (None, False) for c in b['颜色块']):
         from . import face
         m = P.face_model(); faces = face.ells_table(m)
         off = [p['编号'] for p in m.people if not p['涂']]
         if not faces['椭圆']: warn.append('人脸涂绿：没有要涂的脸')
         if off: warn.append(f'人脸涂绿：第 {"、".join(map(str, off))} 个人不涂')
     return {'工程': P.dir, '原片': d['原片']['文件'], '宽': d['原片']['宽'], '高': d['原片']['高'], '帧率': fps, '遮罩素材': masks,
-            '平台': platform, '导出框': box, '方向': b['方向'], '框': list(b['框']),
+            '平台': platform, '单段秒数': ms, '切分点': cs, '导出框': box, '方向': b['方向'], '框': list(b['框']),
             '颜色块': [dict(c) for c in b['颜色块']], '段': segs, '段音频': seg_audio,
             '音频来源': None if au is None else {k: au[k] for k in ('来源', '文件', '基准')},
             '编码': enc, '警告': warn, **({'人脸椭圆': faces} if faces else {})}
 
 
-def plan(P, box, platform, in_frame=None, out_frame=None):
+def plan(P, box, platform, in_frame=None, out_frame=None, max_sec=None, cuts=None):
     """导出前看一眼：分几段、每段哪几帧、多长、放大倍数、警告（不导出）。"""
-    a = job_args(P, box, platform, in_frame, out_frame)
+    a = job_args(P, box, platform, in_frame, out_frame, max_sec=max_sec, cuts=cuts)
     F = boxes.fps_fraction(a['帧率'])
-    return {'平台': a['平台'], '导出框': box, '方向': a['方向'], '框': a['框'],
+    return {'平台': a['平台'], '单段秒数': a['单段秒数'], '切分点': a['切分点'], '默认秒数': platforms.SPECS[a['平台']]['最长'],
+            '可选秒数': platforms.SPECS[a['平台']]['可选秒数'],
+            '导出框': box, '方向': a['方向'], '框': a['框'],
             '输出尺寸': list(boxes.OUT[a['方向']]), '放大倍数': round(boxes.zoom_of(a['框'], a['方向']), 4),
             '段': [{'段': k + 1, '起帧': sa, '止帧': sb - 1, '帧数': sb - sa, '起秒': round(float(sa / F), 4),
                    '时长': round(float((sb - sa) / F), 4), '平台时长': platforms.platform_seconds(sb - sa, a['帧率'], a['平台'])}
                   for k, (sa, sb) in enumerate(a['段'])],
-            '规格': platforms.SPECS[a['平台']]['说明'], '音频': a['音频来源'], '编码': a['编码'], '警告': a['警告']}
+            '规格': platforms.spec_text(a['平台'], a['单段秒数'], a['切分点']), '音频': a['音频来源'], '编码': a['编码'], '警告': a['警告']}
 
 
 def _encoder(out, size, fps, enc, au, col):
@@ -159,7 +164,7 @@ def painted_frames(a, paint=None, say=print):
     painters = {c['编号']: Painter(c, a['遮罩素材'], path) for c in a['颜色块'] if c.get('遮罩')}
     if a.get('人脸椭圆'):
         from . import face
-        painters.update({c['编号']: face.Painter(a['人脸椭圆']) for c in a['颜色块'] if c.get('人脸')})
+        painters.update({c['编号']: face.Painter(a['人脸椭圆']) for c in a['颜色块'] if c.get('人脸') not in (None, False)})
     say(f'导出 {a["平台"]}：框 {box}（{orient}），帧 {A}–{B - 1}，{len(segs)} 段，解码区 {X0},{Y0} {X1 - X0}×{Y1 - Y0}')
     n = A
     for f in frames(a['原片'], W, H, crop=(X0, Y0, X1 - X0, Y1 - Y0), start=A, count=B - A):
@@ -228,7 +233,10 @@ def make_record(a, r, no, files, source, rev, when):
                      '时长': round(float(s['帧数'] / F), 6), 'sha256': s['sha256'], '大小': s['大小'],
                      '音频': None if au is None else {'起秒': round(au['起'], 6), '起采样': au['起采样'],
                                                      '采样数': au['采样数'], '采样率': au['采样率']}})
-    return {'编号': no, '时间': when, '来源': source, '工程版本': rev, '平台': a['平台'], '导出框': a['导出框'],
+    return {'编号': no, '时间': when, '来源': source, '工程版本': rev, '平台': a['平台'],
+            **({'单段秒数': a['单段秒数']} if a.get('单段秒数') is not None else {}),
+            **({'切分点': a['切分点']} if a.get('切分点') else {}),
+            '导出框': a['导出框'],
             '方向': orient, '框': box, '输出尺寸': list(boxes.OUT[orient]), '放大倍数': round(OW / box[2], 6),
             '变换': boxes.export_transform(box, orient),
             '缩放方法': '不缩放' if box[2] == OW else '面积平均' if box[2] > OW else '三次插值',
@@ -236,7 +244,7 @@ def make_record(a, r, no, files, source, rev, when):
             '段': segs, '音频': a['音频来源'],
             '颜色块': [{'编号': c['编号'], '颜色': c['颜色'], 'RGB': list(boxes.COLORS[c['颜色']]),
                        '关键帧': c['关键帧'], '逐帧': r['涂色'][str(c['编号'])], **({'遮罩': c['遮罩']} if c.get('遮罩') else {}),
-                       **({'手画': c['手画']} if c.get('手画') else {}), **({'人脸': c['人脸']} if c.get('人脸') else {})}
+                       **({'手画': c['手画']} if c.get('手画') else {}), **({'人脸': True} if c.get('人脸') not in (None, False) else {})}
                       for c in a['颜色块']],
             '编码': {'视频': 'H.265 libx265 10 位 yuv420p10le hvc1 ' + ('BT.709 tv' if color_of(a['原片'])['709'] else color_of(a['原片'])['setparams'] + ' tv（同原片）'),
                    **a['编码'], '音频': 'AAC'},

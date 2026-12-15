@@ -21,7 +21,7 @@ import hashlib, json, math, os, subprocess, sys, time
 
 import numpy as np
 
-GAP, LINK = 12, 160         # 连轨迹：最多隔几帧、中心距离（1080 高的像素）
+GAP, LINK = 36, 160         # 连轨迹：最多隔几帧、中心距离上限（1080 高的像素）
 CLIP, WEAK = 0.92, 0.65     # 宽 < 0.92 全宽 = 被裁；进出画时 < 0.65 全宽的框不可信
 FIT = 24                    # 外推用最后多少帧检测拟合速度
 MAXEXT = 48                 # 外推最多几帧（速度量出来太慢时，2 秒内出画）
@@ -30,7 +30,14 @@ SIDES = ('自动', '左', '右', '无')
 DETECT_MAX = 2048           # 检测时长边最多这么大
 CACHE = os.path.expanduser('~/Library/Caches/视频修复工具')
 
-SWIFT = r'''// 视频修复工具 人脸检测：从 stdin 逐帧读 BGRA（宽×高×4 字节），每帧输出一行 JSON [[x, y, 宽, 高, 置信度], ...]（像素，左上原点）
+
+def is_face_block(c):
+    """颜色块是否是人脸涂绿块：兼容旧工程的空字典 `{}` 与新版 `True`。"""
+    return isinstance(c, dict) and c.get('人脸') not in (None, False)
+
+
+SWIFT = r'''// 视频修复工具 人脸检测（全图 + 重叠分块多尺度 NMS）：从 stdin 逐帧读 BGRA（宽×高×4 字节），每帧输出一行 JSON [[x, y, 宽, 高, 置信度], ...]（像素，左上原点）
+import CoreGraphics
 import CoreVideo
 import Foundation
 import Vision
@@ -40,6 +47,58 @@ let W = Int(args[1])!, H = Int(args[2])!
 let size = W * H * 4
 let input = FileHandle.standardInput
 let output = FileHandle.standardOutput
+
+func makeROIs(w: Int, h: Int) -> [CGRect] {
+    var rois = [CGRect(x: 0, y: 0, width: 1, height: 1)]
+    let nx = w >= 640 ? 2 : 1
+    let ny = h >= 640 ? 2 : 1
+    if nx == 1 && ny == 1 { return rois }
+    let ov: CGFloat = 0.16
+    let tw = (1.0 + ov * CGFloat(nx - 1)) / CGFloat(nx)
+    let th = (1.0 + ov * CGFloat(ny - 1)) / CGFloat(ny)
+    let sx = nx > 1 ? (1.0 - tw) / CGFloat(nx - 1) : 0
+    let sy = ny > 1 ? (1.0 - th) / CGFloat(ny - 1) : 0
+    for ix in 0..<nx {
+        for iy in 0..<ny {
+            rois.append(CGRect(x: CGFloat(ix) * sx, y: CGFloat(iy) * sy, width: tw, height: th))
+        }
+    }
+    return rois
+}
+
+func iou(_ a: [Double], _ b: [Double]) -> Double {
+    let x0 = max(a[0], b[0]), y0 = max(a[1], b[1])
+    let x1 = min(a[0] + a[2], b[0] + b[2]), y1 = min(a[1] + a[3], b[1] + b[3])
+    let iw = max(0.0, x1 - x0), ih = max(0.0, y1 - y0)
+    let inter = iw * ih
+    if inter <= 0 { return 0 }
+    let ua = a[2] * a[3] + b[2] * b[3] - inter
+    return ua > 0 ? inter / ua : 0
+}
+
+func nms(_ boxes: [[Double]]) -> [[Double]] {
+    let sorted = boxes.sorted { $0[4] > $1[4] }
+    var kept: [[Double]] = []
+    for b in sorted {
+        var dup = false
+        for k in kept {
+            if iou(b, k) >= 0.42 {
+                dup = true; break
+            }
+            let x0 = max(b[0], k[0]), y0 = max(b[1], k[1])
+            let x1 = min(b[0] + b[2], k[0] + k[2]), y1 = min(b[1] + b[3], k[1] + k[3])
+            let inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+            let minArea = min(b[2] * b[3], k[2] * k[3])
+            if minArea > 0 && inter / minArea >= 0.78 && max(b[2], k[2]) / max(1.0, min(b[2], k[2])) < 1.65 {
+                dup = true; break
+            }
+        }
+        if !dup { kept.append(b) }
+    }
+    return kept
+}
+
+let rois = makeROIs(w: W, h: H)
 while true {
     var data = Data(capacity: size)
     while data.count < size {
@@ -57,13 +116,25 @@ while true {
         for y in 0..<H { memcpy(dst + y * stride, src.baseAddress! + y * W * 4, W * 4) }
     }
     CVPixelBufferUnlockBaseAddress(buf, [])
-    let req = VNDetectFaceRectanglesRequest()
-    try VNImageRequestHandler(cvPixelBuffer: buf, options: [:]).perform([req])
-    let boxes = (req.results ?? []).map { o -> [Double] in
-        let b = o.boundingBox
-        return [Double(b.minX) * Double(W), (1 - Double(b.maxY)) * Double(H), Double(b.width) * Double(W), Double(b.height) * Double(H),
-                Double(o.confidence)]
+    let handler = VNImageRequestHandler(cvPixelBuffer: buf, options: [:])
+    var rawBoxes: [[Double]] = []
+    for roi in rois {
+        let req = VNDetectFaceRectanglesRequest()
+        req.regionOfInterest = roi
+        try handler.perform([req])
+        for o in (req.results ?? []) {
+            if o.confidence < 0.35 { continue }
+            let r = VNImageRectForNormalizedRectUsingRegionOfInterest(o.boundingBox, W, H, roi)
+            let bx = Double(r.minX)
+            let by = Double(H) - Double(r.maxY)
+            let bw = Double(r.width)
+            let bh = Double(r.height)
+            if bw >= 8 && bh >= 8 {
+                rawBoxes.append([bx, by, bw, bh, Double(o.confidence)])
+            }
+        }
     }
+    let boxes = nms(rawBoxes)
     output.write(try JSONSerialization.data(withJSONObject: boxes))
     output.write("\n".data(using: .utf8)!)
 }
@@ -100,21 +171,55 @@ def detector(src_code=None, name='face_detect', env='XIUFU_FACE_DETECTOR'):
     return exe
 
 
-def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, extra=0):
-    """逐帧找脸。返回每帧 [[x, y, 宽, 高, 置信度], ...]（原片像素）。exe / extra：别的检测程序，框后面多给 extra 个数（原样带回）。"""
+def _box_intersects(b, roi, pad=0.05):
+    """检测框 b=[x, y, w, h, ...] 是否与导出框 roi=[rx, ry, rw, rh] 相交（含少量边缘容差，进出框时不断）。"""
+    rx, ry, rw, rh = roi
+    mx, my = rw * pad, rh * pad
+    x0, y0, x1, y1 = b[0], b[1], b[0] + b[2], b[1] + b[3]
+    return x1 >= rx - mx and x0 <= rx + rw + mx and y1 >= ry - my and y0 <= ry + rh + my
+
+
+def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, extra=0, roi=None):
+    """逐帧找脸。返回每帧 [[x, y, 宽, 高, 置信度], ...]（原片像素）。
+    roi = 导出框 [x, y, w, h]（给了就只在导出框附近裁切高分辨率检测并过滤到框内；不给就全画面检测）。
+    exe / extra：别的检测程序，框后面多给 extra 个数（原样带回）。"""
     exe = exe or detector()
-    s = min(1.0, DETECT_MAX / max(W, H))
-    dw, dh = (W, H) if s == 1 else (int(round(W * s / 2)) * 2, int(round(H * s / 2)) * 2)
-    vf = (f'scale={dw}:{dh}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int,format=bgra')
-    say(f'找脸：{W}×{H}' + (f'（检测时缩到 {dw}×{dh}）' if s < 1 else '') + f'，{N} 帧，macOS Vision')
+    cx, cy, cw, ch = 0, 0, W, H
+    if roi is not None:
+        rx, ry, rw, rh = [int(round(v)) for v in roi]
+        px = max(48, int(round(rw * 0.12)))
+        py = max(48, int(round(rh * 0.12)))
+        x0 = max(0, (rx - px) // 2 * 2)
+        y0 = max(0, (ry - py) // 2 * 2)
+        x1 = min(W, -(-(rx + rw + px) // 2) * 2)
+        y1 = min(H, -(-(ry + rh + py) // 2) * 2)
+        if x1 - x0 >= 32 and y1 - y0 >= 32:
+            cx, cy, cw, ch = x0, y0, x1 - x0, y1 - y0
+    long_side = max(cw, ch)
+    is_crop = (cx, cy, cw, ch) != (0, 0, W, H)
+    if long_side > DETECT_MAX:
+        s = DETECT_MAX / long_side
+    elif is_crop and not os.environ.get('XIUFU_FACE_DETECTOR') and long_side < 1280:
+        s = min(2.0, 1280.0 / long_side)
+    else:
+        s = 1.0
+    dw = max(2, int(round(cw * s / 2)) * 2) if s != 1.0 else cw
+    dh = max(2, int(round(ch * s / 2)) * 2) if s != 1.0 else ch
+    crop_f = f'crop={cw}:{ch}:{cx}:{cy},' if (cx, cy, cw, ch) != (0, 0, W, H) else ''
+    vf = (f'{crop_f}scale={dw}:{dh}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int,format=bgra')
+    scope = f'导出框 {roi[2]}×{roi[3]}（裁 {cw}×{ch}）' if roi is not None else f'全画面 {W}×{H}'
+    say(f'找脸：{scope}' + (f' → 检测 {dw}×{dh}' if (dw, dh) != (cw, ch) else '') + f'，{N} 帧，macOS Vision')
     dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-i', path, '-map', '0:v:0', '-vf', vf, '-fps_mode', 'passthrough',
                             '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
     det = subprocess.Popen([*([sys.executable] if exe.endswith('.py') else []), exe, str(dw), str(dh)], stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     dec.stdout.close()
-    fx, fy = W / dw, H / dh
+    fx, fy = cw / dw, ch / dh
     res = []
     for line in det.stdout:
-        res.append([[b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy, b[4], *b[5:5 + extra]] for b in json.loads(line)])
+        mapped = [[cx + b[0] * fx, cy + b[1] * fy, b[2] * fx, b[3] * fy, b[4], *b[5:5 + extra]] for b in json.loads(line)]
+        if roi is not None:
+            mapped = [b for b in mapped if _box_intersects(b, roi)]
+        res.append(mapped)
         if progress: progress(len(res), N)
     err = det.stderr.read()
     if det.wait(): raise FaceError(f'人脸检测程序出错（退出码 {det.returncode}）：{err.strip()[-500:]}')
@@ -124,27 +229,111 @@ def detect(path, W, H, N, matrix='bt709', progress=None, say=print, exe=None, ex
 
 
 # ---------- 轨迹 ----------
+def _track_pred(t, n):
+    """根据轨迹末尾预测第 n 帧的中心 (cx, cy) 与脸宽 w（含温和速度预测，避免多人场景串号）。"""
+    fn, b = t[-1]
+    cx, cy, w = b[0] + b[2] / 2, b[1] + b[3] / 2, b[2]
+    dt = n - fn
+    if dt <= 0 or len(t) < 2:
+        return cx, cy, w
+    # 取最近最多 6 帧估计速度（限幅，防外推跑偏）
+    k0 = max(0, len(t) - 6)
+    f0, b0 = t[k0]
+    span = fn - f0
+    if span >= 1:
+        vx = (cx - (b0[0] + b0[2] / 2)) / span
+        vy = (cy - (b0[1] + b0[3] / 2)) / span
+        cap = max(8.0, w * 0.25)
+        vx = float(np.clip(vx, -cap, cap))
+        vy = float(np.clip(vy, -cap, cap))
+        use_dt = min(dt, 10)
+        return cx + vx * use_dt, cy + vy * use_dt, w
+    return cx, cy, w
+
+
 def link(det, H):
-    """连成每个人的轨迹：[[(帧, [x, y, 宽, 高, 置信度]), ...], ...]，按第一次出现的中心 x 从左到右排。"""
-    dmax = LINK * H / 1080
+    """连成每个人的轨迹：[[(帧, [x, y, 宽, 高, 置信度]), ...], ...]，按第一次出现的中心 x 从左到右排。
+    使用最优二分匹配（匈牙利算法）+ 按脸宽自适应门限 + 断轨缝合，多人同框不易串号、短暂低头/侧脸不断遮罩。"""
+    from scipy.optimize import linear_sum_assignment
+    base_max = LINK * H / 1080.0
     tracks = []
     for n, f in enumerate(det):
-        for b in sorted(f, key=lambda b: -b[4]):
-            c = (b[0] + b[2] / 2, b[1] + b[3] / 2)
-            cand = [t for t in tracks if t[-1][0] != n and n - t[-1][0] <= GAP]
-            d = [abs(t[-1][1][0] + t[-1][1][2] / 2 - c[0]) + abs(t[-1][1][1] + t[-1][1][3] / 2 - c[1]) for t in cand]
-            if d and min(d) < dmax: cand[int(np.argmin(d))].append((n, b))
-            else: tracks.append([(n, b)])
-    tracks.sort(key=lambda t: t[0][1][0] + t[0][1][2] / 2)
-    return tracks
+        if not f:
+            continue
+        dets = sorted(f, key=lambda b: -b[4])
+        cand = [t for t in tracks if t[-1][0] != n and 1 <= n - t[-1][0] <= GAP]
+        matched_d = set()
+        if cand:
+            BIG = 1e9
+            cost = np.full((len(cand), len(dets)), BIG, dtype=np.float64)
+            for ti, t in enumerate(cand):
+                px, py, tw = _track_pred(t, n)
+                dt = n - t[-1][0]
+                # 小脸多人时门限随脸宽收缩防串号，大特写放宽
+                gate = min(max(tw * 2.2, H * 0.045), max(base_max, tw * 2.5)) * (1.0 + 0.03 * min(dt - 1, 20))
+                for di, b in enumerate(dets):
+                    bw = max(1.0, b[2])
+                    ratio = bw / max(1.0, tw)
+                    if ratio < 0.42 or ratio > 2.4:
+                        continue
+                    dcx, dcy = b[0] + b[2] / 2, b[1] + b[3] / 2
+                    dist = abs(px - dcx) + abs(py - dcy)
+                    if dist < gate:
+                        # 轻微惩罚尺寸突变，优先匹配同一个人
+                        cost[ti, di] = dist + abs(math.log(ratio)) * tw * 0.4
+            rows, cols = linear_sum_assignment(cost)
+            for r, c in zip(rows, cols):
+                if cost[r, c] < BIG * 0.5:
+                    cand[r].append((n, dets[c]))
+                    matched_d.add(c)
+        for di, b in enumerate(dets):
+            if di not in matched_d:
+                tracks.append([(n, b)])
+
+    # 二次缝合：如果有人转头/被挡超过 GAP 帧（最多 48 帧），同位置、同脸宽的相邻断轨合并回同一个人
+    tracks.sort(key=lambda t: t[0][0])
+    merged = []
+    for t in tracks:
+        best_i, best_score = None, 1e9
+        t_start, b_start = t[0]
+        scx, scy, sw = b_start[0] + b_start[2] / 2, b_start[1] + b_start[3] / 2, max(1.0, b_start[2])
+        for mi, m in enumerate(merged):
+            m_end, _ = m[-1]
+            dt = t_start - m_end
+            if not (1 <= dt <= 48):
+                continue
+            px, py, mw = _track_pred(m, t_start)
+            ratio = sw / max(1.0, mw)
+            if ratio < 0.55 or ratio > 1.8:
+                continue
+            dist = abs(px - scx) + abs(py - scy)
+            gate = min(max(mw * 2.0, H * 0.04), max(base_max, mw * 2.2))
+            if dist < gate and dist < best_score:
+                best_score = dist
+                best_i = mi
+        if best_i is not None:
+            merged[best_i].extend(t)
+        else:
+            merged.append(t)
+
+    merged.sort(key=lambda t: t[0][1][0] + t[0][1][2] / 2)
+    return merged
 
 
 def smooth(v):
-    """先中值去跳点，再高斯去抖，首尾按边界值延伸。"""
-    p = np.pad(v, 2, mode='edge')
-    med = np.median(np.lib.stride_tricks.sliding_window_view(p, 5), axis=1)
+    """先中值去跳点，再高斯去抖，首尾按线性斜率外推延伸（匀速运动端点不偏移）。"""
+    v = np.asarray(v, dtype=np.float64)
+    if len(v) <= 2:
+        return v.copy()
+    def _lin_pad(arr, k):
+        l_slope = arr[1] - arr[0]
+        r_slope = arr[-1] - arr[-2]
+        left = arr[0] - l_slope * np.arange(k, 0, -1)
+        right = arr[-1] + r_slope * np.arange(1, k + 1)
+        return np.r_[left, arr, right]
+    med = np.median(np.lib.stride_tricks.sliding_window_view(_lin_pad(v, 2), 5), axis=1)
     k = np.exp(-np.arange(-4, 5) ** 2 / (2 * 1.5 ** 2))
-    return np.convolve(np.pad(med, 4, mode='edge'), k / k.sum(), mode='valid')
+    return np.convolve(_lin_pad(med, 4), k / k.sum(), mode='valid')
 
 
 def edge_of(b, full, W):
@@ -182,7 +371,8 @@ def person(t, p, N, W, H):
             k = next((j for j in idx if bs[j, 2] >= WEAK * full), None)
             if k is None: continue
             inner = idx[idx.index(k):]
-            pos = [j for j in inner if not clipped[j]][:FIT]       # 头的真实速度：没被裁的那段（被裁时框的内侧边比头走得快）
+            unclipped = [j for j in inner if bs[j, 2] >= 0.99 * full]
+            pos = unclipped[:FIT] if len(unclipped) >= 6 else [j for j in inner if not clipped[j]][:FIT]       # 头的真实速度：没被裁的那段（被裁时框的内侧边比头走得快）
             if len(pos) < 6 or abs(ns[pos[0]] - ns[k]) > 2 * FIT: pos = inner[:FIT]
             v = np.polyfit(ns[pos], cx[pos], 1)[0] if len(pos) >= 3 else 0.0
             out = 1 if e == '右' else -1                 # 出画方向（x 变大 = 往右）
@@ -256,6 +446,7 @@ class Model:
     def summary(self):
         return [{'编号': r['编号'], '涂': r['涂'], '边': r['边'], '帧': [r['lo'], r['hi']], '检测': r['检测帧'],
                  '全脸宽': r['全脸宽'], '被裁帧': r['被裁'], '关键帧': r['关键帧'],
+                 '大小': '大' if abs(r['椭圆'].get('宽', 0) - SIZES['大']['宽']) < 0.02 else '标准',
                  '自动': [{k: a[k] for k in ('方向', '边', '帧', 'x', '速度')} | {'不可信': len(a['去掉'])} for a in r['自动关键帧']],
                  '椭圆': r['椭圆'], '首帧中心': [round(float(r['cx'][r['lo']]), 1), round(float(r['cy'][r['lo']]), 1)]}
                 for r in self.people]
@@ -418,10 +609,10 @@ def ells_table(m):
 
 # ---------- 任务（worker 里跑） ----------
 def run(a, progress=None, say=print):
-    """检测（可选接着整幅出片）：a = {'原片', '宽', '高', '帧数', '帧率', '色彩', 'out_det', 'render': 出片路径或 None, '人脸': 现有设置或 None}。"""
+    """检测（可选接着整幅出片）：a = {'原片', '宽', '高', '帧数', '帧率', '色彩', 'out_det', 'roi': 导出框或 None, 'render': 出片路径或 None, '人脸': 现有设置或 None}。"""
     t0 = time.time()
     det = detect(a['原片'], a['宽'], a['高'], a['帧数'], a['色彩']['矩阵'],
-                 progress=(lambda d, t: progress(d, t * (2 if a.get('render') else 1))) if progress else None, say=say)
+                 progress=(lambda d, t: progress(d, t * (2 if a.get('render') else 1))) if progress else None, say=say, roi=a.get('roi'))
     os.makedirs(os.path.dirname(a['out_det']), exist_ok=True)
     with open(a['out_det'], 'w', encoding='utf-8') as f: json.dump(det, f)
     tracks = link(det, a['高'])

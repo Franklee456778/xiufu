@@ -3,7 +3,7 @@ import json, os, signal, subprocess, sys, time
 
 import httpx
 
-from . import __version__
+from . import API, CODE_HASH, __version__
 
 STATE_DIR = os.path.expanduser('~/Library/Application Support/视频修复工具')
 STATE_FILE = os.path.join(STATE_DIR, 'engine.json')
@@ -19,9 +19,11 @@ def _state():
         return None
 
 
-def _headers(st):
+def _headers(st, source=None):
     t = (st or {}).get('token')
-    return {'X-Xiufu-Token': t} if t else {}
+    h = {'X-Xiufu-Token': t} if t else {}
+    if source: h['X-Xiufu-Source'] = source
+    return h
 
 
 def _alive(st):
@@ -57,24 +59,46 @@ def _running(pid):
         return False
 
 
-def stop_engine():
-    """停引擎，等进程真正退出（工程锁随进程释放）；5 秒还没退就强制结束。"""
+def cleanup_orphan_servers(keep_pids=()):
+    """清理本机所有旧的 / 脱管的 xiufu 后台引擎进程（释放它们占用的工程 .lock），不碰 xiufu mcp。"""
+    keep = {os.getpid(), os.getppid(), *(int(p) for p in keep_pids if p)}
+    pids = set()
     st = _state()
-    if not st: return False
+    if st and st.get('pid') and int(st['pid']) not in keep:
+        pids.add(int(st['pid']))
     try:
-        os.kill(st['pid'], signal.SIGTERM)
-    except ProcessLookupError:
+        out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True, timeout=3).stdout
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit(): continue
+            pid, cmd = int(parts[0]), parts[1]
+            if pid in keep: continue
+            if ('xiufu.server' in cmd or 'xiufu serve' in cmd or 'xiufu-serve' in cmd) and 'xiufu mcp' not in cmd:
+                pids.add(pid)
+    except Exception:
         pass
-    for _ in range(50):
+    for pid in pids:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    deadline = time.time() + 4.5
+    alive = {p for p in pids if _running(p)}
+    while alive and time.time() < deadline:
         time.sleep(0.1)
-        if not _running(st['pid']): break
-    else:
-        try: os.kill(st['pid'], signal.SIGKILL)
-        except ProcessLookupError: pass
+        alive = {p for p in alive if _running(p)}
+    for pid in alive:
+        try: os.kill(pid, signal.SIGKILL)
+        except OSError: pass
+    if alive:
         time.sleep(0.2)
+    return sorted(pids)
+
+
+def stop_engine():
+    """停掉全部后台引擎进程（含脱管孤儿进程），等进程真正退出以释放工程 .lock。"""
+    killed = cleanup_orphan_servers()
     try: os.remove(STATE_FILE)
     except OSError: pass
-    return True
+    return bool(killed)
 
 
 class Client:
@@ -86,7 +110,7 @@ class Client:
 
     def _connect(self):
         st = _state(); h = st and _alive(st)
-        if h and (h['version'] != __version__ or not st.get('token')):
+        if h and (h['version'] != __version__ or h.get('api') != API or h.get('code_hash') != CODE_HASH or not st.get('token')):
             if h['jobs_running']:
                 raise EngineError(f'引擎版本 {h["version"]} 和这边 {__version__} 不同，但它还有任务在跑，等跑完再重启')
             stop_engine(); h = None
@@ -97,7 +121,7 @@ class Client:
         if self.http is not None:
             try: self.http.close()
             except Exception: pass
-        self.http = httpx.Client(base_url=self.base, headers=_headers(st), timeout=httpx.Timeout(60, read=1900))
+        self.http = httpx.Client(base_url=self.base, headers=_headers(st, self.source), timeout=httpx.Timeout(60, read=1900))
 
     def _r(self, resp):
         if resp.status_code >= 400:

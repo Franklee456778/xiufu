@@ -92,8 +92,7 @@ def painted(rect, box, orient):
     return [i0, j0, i1, j1]
 
 
-def seg_plan(a, b, fps, platform):
-    """导出的帧范围 [a, b)（b 不含）怎么分段，返回 [[起, 止), ...]。规则查平台规格表（platforms.py）：
-    H3 一段整条；Flow 每段最多 10 秒（帧数向下取整），下一段从上一段结束前 2 秒开始，最后一段照实；Seedance 2.5 每段最多 30 秒、重叠 2 秒。"""
+def seg_plan(a, b, fps, platform, max_sec=None, cuts=None):
+    """导出的帧范围 [a, b)（b 不含）怎么分段，返回 [[起, 止), ...]。规则查平台规格表（platforms.py）；cuts 为切分时间点秒数，max_sec 可覆盖单段最长秒数（0=整条）。"""
     from . import platforms
-    return platforms.seg_plan(a, b, fps, platform)
+    return platforms.seg_plan(a, b, fps, platform, max_sec=max_sec, cuts=cuts)

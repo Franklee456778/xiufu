@@ -40,10 +40,13 @@ INSTRUCTIONS = """视频修复工具（打补丁）。流程：
 7. 补丁已在别处合成好、只有成片和底片：原片 = 成片；reference_build 做参考片 → region_infer 反推替换区（或登记用户的）→
    param_set 出片 = {"方式":"YUV增量", ...} → op_add 成片接缝修整（颜色规则先量这一镜人物和墙、玻璃的颜色分布）→ 样张 → 出成片（自动量验收数字，也可 qc_run）
 8. 抠绿幕：原片 = 绿幕素材；key_build（Fusion Delta Keyer）→ param_set 出片 = {"方式":"透明","抠像":名字,…} → 样张 → 出成片（ProRes 4444 带透明通道）
-8b. 矩形替换+调色不够时加「工序」（0.5）：op_kinds 看有哪些、参数怎么写 → 要遮罩先做「素材」：asset_build 用 SAM 2 跟踪
-   （或 asset_add 登记已有的 .npy），frame_get layer=mask 看遮罩 → op_add 按顺序加工序（分区羽化 / 低频校正 / 抹掉 / 盖回原片，
-   或工程/工序/名.py 的试验工序「工程:名」）→ render_samples(steps=True) → frame_get layer=step / evidence 看每一道之后的画面和证据图
-   补丁不用了：param_set 补丁.N.停用 = true
+8b. 矩形替换+调色不够时用「工序 + 素材 + 逃生舱」（0.5+）：
+   - 纯数据逃生舱（首选，无需 op_trust）：外部 Python 算好的逐帧软 Alpha `.npy`（(帧, 对象, 高, 宽) uint8）用 asset_add 登记后，直接
+     `param_set 补丁.0.替换区遮罩 = "素材名#对象"` 接管主替换区；外部算好的 DTW 非线性时间对齐直接 `param_set 补丁.0.段.0.帧映射 = [p0, p1, ...]`
+     接管取帧——自动复用 xiufu 色彩标签、外圈调色、界面预览、审片与 10 位交付，严禁脱离 xiufu 另写整套 ffmpeg 出片脚本
+   - 工序逃生舱：op_kinds 看自带工序与参数 → asset_build（SAM 2）或 asset_add 做遮罩，frame_get layer=mask 看遮罩 → op_add 按顺序加工序
+     （分区羽化 / 低频校正 / 抹掉 / 盖回原片 / 换色，或 工程/工序/名.py 的试验工序「工程:名」+ self.evidence 吐自定义诊断图，经 op_trust 信任）
+     → render_samples(steps=True) → frame_get layer=step / evidence 逐道看画面和证据图。补丁停用：param_set 补丁.N.停用 = true
 8c. 审片（交付前、改完一版后）：qc_run 审最新成片（自动和上一版比）→ 先看总览的数字：三分类「新出现」、越界改动、必查帧、九宫格可疑格 →
    qc_get 看细节数字 → 只打开数字指到的图 frame_get(layer="qc", name="审片目录/接触表")。「两版都有」的不用反复追，只追新出现的
 8d. 提升画质素材（给 Seedance 2.5 的 @视频1，11-27）：depth_status 看深度环境（没有就让用户跑 xiufu depth setup）→ upscale_plan 看设置、σ、分段和平台时长 →
@@ -151,9 +154,10 @@ def upscale_get(project: str) -> dict[str, Any]:
 
 @mcp.tool()
 def param_set(project: str, path: str, value: Any, base_rev: int | None = None) -> dict[str, Any]:
-    """改一个参数。path 点分，例：补丁.0.替换区 = [[x0,y0,x1,y1],...]（原片坐标，多个矩形 = 台阶形）；补丁.0.羽化 = 6 或 [左,上,右,下]；
-    补丁.0.调色 = {"方式":"增益+偏移"|"只偏移"|"无", ...}；补丁.0.调色参照 = {"外圈":[10,28]} 或 {"框":[...],"排除":[...]}；
-    补丁.0.变换 = {"缩放","旋转","tx","ty"}；补丁.0.段.1.起点；补丁.0.交叉淡化；工作区；出片.压缩.码率。返回旧值，可用 undo 撤销。"""
+    """改一个参数。path 点分，例：补丁.0.替换区 = [[x0,y0,x1,y1],...]（原片坐标，多个矩形 = 台阶形）；
+    补丁.0.替换区遮罩 = "素材名#对象"（直接用 asset_add 登记的软 Alpha .npy 接管替换区）；补丁.0.羽化 = 6 或 [左,上,右,下]；
+    补丁.0.调色 = {"方式":"增益+偏移"|"只偏移"|"无", "斜率范围":[0.97,1.03], "最小跨度":0.18, ...}；补丁.0.调色参照 = {"外圈":[10,28]} 或 {"框":[...],"排除":[...]}；
+    补丁.0.变换 = {"缩放","旋转","tx","ty"}；补丁.0.段.0.起点；补丁.0.段.0.帧映射 = [0,0,1,2,...]（DTW 逐帧时间映射表）；补丁.0.交叉淡化；工作区；出片.压缩.码率。返回旧值，可用 undo 撤销。"""
     return _call(C().cmd, project, 'param_set', {'path': path, 'value': value}, base_rev)
 
 
@@ -309,19 +313,23 @@ def block_track(project: str, block: int, frame: int, x: float, y: float) -> dic
 
 
 @mcp.tool()
-def export_plan(project: str, box: int, platform: str, in_frame: int | None = None, out_frame: int | None = None) -> dict[str, Any]:
-    """导出前看分段：platform = H3（一段整条）/ Flow（每段 ≤10 秒，下一段从上一段结束前 2 秒开始）/ Seedance2.5（别名 SD2.5，单条 ≤30 秒，超长重叠 2 秒）。
-    规格表见 platform_specs。返回每段帧范围、时长、平台时长（Seedance 要填的整数秒）、放大倍数、音频来源、警告。"""
-    return _call(C().get, '/export/plan', dir=project, box=box, platform=platform, in_frame=in_frame, out_frame=out_frame)
+def export_plan(project: str, box: int, platform: str, in_frame: int | None = None, out_frame: int | None = None,
+                max_sec: float | None = None, cuts: str = '') -> dict[str, Any]:
+    """导出前看分段：platform = Flow（默认每段 ≤8 秒自动分段，重叠 2 秒）/ H3（默认整条）/ Seedance2.5（别名 SD2.5，默认整条）。
+    cuts = 手动切分时间点秒数（如 "6" 或 "6, 14"：14s 视频填 "6" → 0–6s 与 6–14s；Flow 下自动留 2 秒重叠供光流平滑剪辑）；
+    max_sec = 单段最长秒数（0 表示整条不切分；不填按平台默认）。返回每段帧范围、时长、平台时长、放大倍数、警告。"""
+    return _call(C().get, '/export/plan', dir=project, box=box, platform=platform, in_frame=in_frame, out_frame=out_frame,
+                 max_sec=max_sec, cuts=cuts)
 
 
 @mcp.tool()
 def export_run(project: str, box: int, platform: str, in_frame: int | None = None, out_frame: int | None = None,
-               bitrate: str = '') -> dict[str, Any]:
+               bitrate: str = '', max_sec: float | None = None, cuts: str = '') -> dict[str, Any]:
     """导出生成素材到 工程/导出/ZB_日期_镜号导出NN(_段).mp4：1080 竖/横，H.265 10 位 hvc1 BT.709，码率默认 80M（bitrate 可改），AAC 320k。
-    入点出点不给就用导出框上设的（没设 = 整条）。导出档案自动写进工程。返回任务号，用 job_wait 等。不会提交任何生成平台。"""
+    cuts 可手动填切分时间点（如 "6" 或 "6, 14"）；max_sec 可指定单段最长秒数（0 = 整条不切分）。导出档案自动写进工程。返回任务号，用 job_wait 等。"""
     return _call(C().job, project, 'export', {'box': box, 'platform': platform, 'in_frame': in_frame,
-                                              'out_frame': out_frame, 'bitrate': bitrate or None})
+                                              'out_frame': out_frame, 'bitrate': bitrate or None, 'max_sec': max_sec,
+                                              'cuts': cuts or None})
 
 
 @mcp.tool()
@@ -580,7 +588,19 @@ def engine_job(project: str, type: str, args: dict[str, Any] | None = None) -> d
     return _call(C().job, project, type, args or {})
 
 
+def _heartbeat_loop():
+    import time
+    while True:
+        try:
+            C().get('/mcp/ping')
+        except Exception:
+            pass
+        time.sleep(40)
+
+
 def main():
+    import threading
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     mcp.run()
 
 

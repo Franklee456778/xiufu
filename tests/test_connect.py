@@ -42,3 +42,19 @@ def test_codex_new(home):
     h, entry = home
     connect.apply('codex', entry)
     assert '[mcp_servers.xiufu]' in (h / '.codex' / 'config.toml').read_text()
+
+
+def test_gemini_cursor_and_all(home):
+    h, entry = home
+    (h / '.cursor').mkdir()
+    p0 = connect.plan(entry)
+    assert not p0['Gemini CLI']['已连好'] and '手动步骤' in p0['Gemini CLI']
+    assert p0['Cursor']['已安装'] and not p0['Cursor']['已连好']
+    res = connect.apply('all', entry)
+    assert 'Claude Code' in res and 'Codex' in res and 'Gemini CLI' in res and 'Cursor' in res
+    gj = json.loads((h / '.gemini' / 'settings.json').read_text())
+    cj = json.loads((h / '.cursor' / 'mcp.json').read_text())
+    assert gj['mcpServers']['xiufu']['command'] == entry and gj['mcpServers']['xiufu']['env']['XIUFU_SOURCE'] == 'Gemini'
+    assert cj['mcpServers']['xiufu']['command'] == entry and cj['mcpServers']['xiufu']['env']['XIUFU_SOURCE'] == 'Cursor'
+    p1 = connect.plan(entry)
+    assert set(p1['摘要']['已连简称']) >= {'Claude', 'Codex', 'Gemini', 'Cursor'}

@@ -21,18 +21,24 @@ struct XiufuApp: App {
 
     init() {
         NSApplication.shared.setActivationPolicy(.regular)   // 不是从 Xcode 起的也要有菜单栏和程序坞图标
-        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)   // 只有暗色（达芬奇配色），原生控件也按暗色画
+        let isLight = UserDefaults.standard.bool(forKey: "外观.亮色模式")
+        NSApplication.shared.appearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
     }
 
     var body: some Scene {
         Window("视频修复工具", id: "main") {
             ContentView()
                 .environment(store)
-                .buttonStyle(DVButtonStyle())               // 全部按钮：达芬奇式，悬停灰白边，不铺彩色
+                .font(.system(size: 13.5))
+                .buttonStyle(DVButtonStyle())               // 全部按钮：暗色/亮色自适应，悬停描边
                 .toggleStyle(DVCheckboxStyle())
-                .tint(Theme.tint)                           // 进度条、滑块：浅灰
-                .onAppear { AppDelegate.store = store; store.pendingOpen = AppDelegate.pending; AppDelegate.pending = [] }
-                .frame(minWidth: 1100, minHeight: 680)
+                .tint(Theme.tint)
+                .preferredColorScheme(store.lightMode ? .light : .dark)
+                .onAppear {
+                    store.applyAppearance()
+                    AppDelegate.store = store; store.pendingOpen = AppDelegate.pending; AppDelegate.pending = []
+                }
+                .frame(minWidth: 1140, minHeight: 700)
         }
         .defaultSize(width: 1500, height: 920)
         .windowResizability(.contentMinSize)     // 只管最小尺寸：右边面板变长时不要自己撑大窗口
@@ -46,10 +52,18 @@ struct XiufuApp: App {
                 Button("打开工程…") { Sidebar().openPanel(dirs: true) }.keyboardShortcut("o")
             }
             CommandMenu("工具") {
-                Button("连接 Claude Code / Codex…") { store.showConnect = true }
+                Button("连接智能体（MCP 直连）…") { store.showConnect = true }
+                Divider()
+                Button("重启后台引擎（清理占用）") { Task { await store.restartEngine() } }
+                Button("关闭后台引擎") { Task { await store.stopEngine() } }.disabled(!store.engineReady)
+                Divider()
                 Button("检查 ffmpeg") { Task { await store.checkFFmpeg(refresh: true); if store.ffmpegStatus == nil { store.alert = "ffmpeg 可以用" } } }
+                Button("快捷键一览…") { store.showShortcuts = true }.keyboardShortcut("/", modifiers: [.command])
             }
             CommandMenu("显示") {
+                Button(store.lightMode ? "切换暗色模式" : "切换亮色模式") { store.lightMode.toggle() }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                Divider()
                 Button("适合窗口") { store.fit() }.keyboardShortcut("0")
                 Button("100%") { store.actualSize() }.keyboardShortcut("1")
                 Button("放大") { store.zoomAround(CGPoint(x: store.viewSize.width / 2, y: store.viewSize.height / 2), to: store.zoom * 2) }.keyboardShortcut("=")

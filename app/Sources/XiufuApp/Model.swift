@@ -46,7 +46,9 @@ struct HandBase: Codable, Equatable {
 
 struct HandFrame: Codable, Equatable {
     var 底: HandBase?              // 修正帧：从那次跟踪结果的这一帧开始加减
-    var 笔画: [Stroke]
+    var 笔画: [Stroke]?
+    var 点: [[Double]]?            // 正跟踪锚点（原片坐标）
+    var 排除: [[Double]]?          // 负排除点（原片坐标）
 }
 
 struct HandTrack: Codable, Equatable {
@@ -68,6 +70,30 @@ struct Hand: Codable, Equatable {
     var keys: [Int] { 提示帧.keys.compactMap { Int($0) }.sorted() }
 }
 
+/// 人脸涂绿标记：project.json 里存 `{}`（空字典），兼容 `{}` 或 `true`
+struct FaceFlag: Codable, Equatable {
+    var active: Bool = true
+    init(active: Bool = true) { self.active = active }
+    init(from d: Decoder) throws {
+        if let s = try? d.singleValueContainer(), let b = try? s.decode(Bool.self) {
+            active = b
+            return
+        }
+        _ = try d.container(keyedBy: AnyKey.self)
+        active = true
+    }
+    func encode(to e: Encoder) throws {
+        var c = e.singleValueContainer()
+        try c.encode(active)
+    }
+    private struct AnyKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+}
+
 struct Block: Codable, Identifiable, Equatable {
     var 编号: Int
     var 颜色: String
@@ -75,7 +101,9 @@ struct Block: Codable, Identifiable, Equatable {
     var 跟踪: TrackInfo?
     var 遮罩: MaskSpec?               // 按遮罩涂（0.5）：形状跟着遮罩逐帧变，关键帧只存外接框
     var 手画: Hand?                   // 手画遮罩：用户用笔刷画，SAM 2 跟踪（遮罩.引用 空 = 还没跟踪）
+    var 人脸: FaceFlag?               // 人脸涂绿（Vision 自动找脸椭圆；project.json 存 `{}`）
     var isHand: Bool { 手画 != nil }
+    var isFace: Bool { 人脸?.active == true }
     var tracked: Bool { !(遮罩?.引用.isEmpty ?? true) }
     /// 时间轴上的菱形：矩形块是关键帧，手画遮罩是提示帧
     var keyFrames: [Int] { 手画?.keys ?? timed.compactMap(\.帧) }
@@ -183,6 +211,7 @@ struct AutoReport: Codable, Equatable {
     var 核心区来自: String?
     var 台阶: Int?
     var 调色: String?
+    var 调色说明: String?
     var 亮度系数: Double?
     var 接缝可见度: Double?
     var 最差一段: Double?
@@ -202,6 +231,7 @@ struct RegionStroke: Codable, Equatable {
     var 擦: Bool
     var 点: [[Double]]
     var 范围: [Int]?
+    var 帧: Int?
 }
 
 /// 「整段·跟着人动」的替换区修改：在第 帧 画的笔画交给 SAM 2 跟踪，每一帧按跟出来的形状加进（擦 = 擦出）替换区
@@ -241,10 +271,11 @@ struct Patch: Codable, Equatable {
     var 范围: [Int]?
     var 自动: AutoReport?
     var 停用: Bool
+    var 替换区遮罩: String?            // 外部登记的软 Alpha .npy 素材引用（如 素材名#对象）
     var 修改: [RegionStroke]          // 替换区修改（用笔刷加减的笔画）
     var 跟踪修改: [RegionTrack]        // 整段·跟着人动的修改
     var 衔接: JoinSpec?
-    enum CodingKeys: String, CodingKey { case 名字, 编号, 段, 变换, 替换区, 羽化, 核心区, 范围, 自动, 停用, 替换区修改, 替换区跟踪, 衔接 }
+    enum CodingKeys: String, CodingKey { case 名字, 编号, 段, 变换, 替换区, 替换区遮罩, 羽化, 核心区, 范围, 自动, 停用, 替换区修改, 替换区跟踪, 衔接 }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         名字 = (try? c.decode(String.self, forKey: .名字)) ?? "补丁"
@@ -252,6 +283,7 @@ struct Patch: Codable, Equatable {
         段 = (try? c.decode([PatchSeg].self, forKey: .段)) ?? []
         有变换 = ((try? c.decodeNil(forKey: .变换)) == false) && c.contains(.变换)
         替换区 = ((try? c.decodeIfPresent([[Double]].self, forKey: .替换区)) ?? nil) ?? []
+        替换区遮罩 = try? c.decodeIfPresent(String.self, forKey: .替换区遮罩)
         羽化 = try? c.decodeIfPresent(Double.self, forKey: .羽化)
         核心区 = ((try? c.decodeIfPresent([[Double]].self, forKey: .核心区)) ?? nil) ?? []
         范围 = try? c.decodeIfPresent([Int].self, forKey: .范围)
@@ -262,8 +294,8 @@ struct Patch: Codable, Equatable {
         衔接 = (try? c.decodeIfPresent(JoinSpec.self, forKey: .衔接)) ?? nil
     }
     func encode(to e: Encoder) throws {}       // 界面只读，改都发命令给引擎
-    /// 用笔刷改过替换区（含跟着人动）：画面上画引擎给的真实轮廓
-    var hasEdits: Bool { !修改.isEmpty || !跟踪修改.isEmpty }
+    /// 用笔刷改过替换区（含跟着人动、外部软遮罩）：画面上画引擎给的真实轮廓
+    var hasEdits: Bool { !修改.isEmpty || !跟踪修改.isEmpty || (替换区遮罩 != nil && !(替换区遮罩?.isEmpty ?? true)) }
     /// 修改按范围分组（整段在前）：每组加几笔、减几笔
     var editGroups: [(range: [Int]?, add: Int, sub: Int)] {
         var out: [(range: [Int]?, add: Int, sub: Int)] = []
@@ -276,7 +308,7 @@ struct Patch: Codable, Equatable {
     }
     /// 第 n 帧受哪些「只改一段」影响（含头尾 4 帧渐变）：画轮廓时的缓存键
     func editKey(_ n: Int) -> String {
-        if 跟踪修改.contains(where: { $0.跟踪 != nil }) { return "\(n)" }      // 跟着人动：每帧不一样
+        if 替换区遮罩 != nil || 跟踪修改.contains(where: { $0.跟踪 != nil }) { return "\(n)" }      // 跟着人动 / 外部逐帧遮罩：每帧不一样
         let rs = Set(修改.compactMap { $0.范围 }).filter { $0.count == 2 && n >= $0[0] - 4 && n <= $0[1] + 4 }
         return rs.isEmpty ? "整段" : "\(n)"
     }
@@ -304,16 +336,21 @@ struct OpItem: Codable, Equatable {
     func encode(to e: Encoder) throws {}
 }
 
-struct AssetItem: Codable, Equatable {
+struct AssetItem: Codable, Equatable, Identifiable {
     var 名字: String
     var 种类: String?
     var 对象: [String]?
     var 画面: String?
+    var 文件: String?
+    var id: String { 名字 }
     var label: String { (对象 ?? []).isEmpty ? "\(名字)（\(种类 ?? "素材")）" : "\(名字)（\((对象 ?? []).joined(separator: "、"))）" }
 }
 
 struct OutputSpec: Codable, Equatable {
     var 方式: String?
+    var 抠像: String?
+    var 边缘仿色: Double?
+    var 透明度重映射: [Double]?
 }
 
 struct Version: Codable, Equatable {
@@ -402,17 +439,42 @@ struct ProjectData: Codable {
 struct PlanSeg: Codable, Equatable { var 段: Int; var 起帧: Int; var 止帧: Int; var 帧数: Int; var 起秒: Double; var 时长: Double; var 平台时长: Double? }
 
 // 提升画质（upscale.py）：工程里只读界面要的几项，其余原样留在引擎
+struct UpscaleHead: Codable, Equatable {
+    var 来源: String?
+    var 整头: String?
+}
+struct UpscaleBlurTrack: Codable, Equatable {
+    var 文件: String?
+    var 裁切: [Int]?
+    var 帧数: Int?
+    var 方法: String?
+    var 指纹: String?
+    var 提示帧: [Int]?
+    var 用时: Double?
+}
 struct UpscaleSettings: Codable, Equatable {
     var 路线: String?
     var 模糊档: Double?
     var 模糊σ: Double?
     var 范围: [Int]?
     var 平台: String?
+    var 单段秒数: Double?
+    var 切分点: [Double]?
+    var 自动找脸: Bool?
+    var 模糊笔画: [RegionStroke]?
+    var 模糊跟踪: UpscaleBlurTrack?
+    var 人头: UpscaleHead?
     init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         路线 = try? c.decode(String.self, forKey: .路线); 模糊档 = try? c.decode(Double.self, forKey: .模糊档)
-        模糊σ = try? c.decode(Double.self, forKey: .模糊σ); 范围 = try? c.decode([Int].self, forKey: .范围); 平台 = try? c.decode(String.self, forKey: .平台)
+        模糊σ = try? c.decode(Double.self, forKey: .模糊σ); 范围 = try? c.decode([Int].self, forKey: .范围)
+        平台 = try? c.decode(String.self, forKey: .平台); 单段秒数 = try? c.decode(Double.self, forKey: .单段秒数)
+        切分点 = try? c.decode([Double].self, forKey: .切分点)
+        自动找脸 = try? c.decode(Bool.self, forKey: .自动找脸)
+        模糊笔画 = try? c.decode([RegionStroke].self, forKey: .模糊笔画)
+        模糊跟踪 = try? c.decode(UpscaleBlurTrack.self, forKey: .模糊跟踪)
+        人头 = try? c.decode(UpscaleHead.self, forKey: .人头)
     }
 }
 struct UpscaleWrap: Codable, Equatable { var 设置: UpscaleSettings? }
@@ -426,7 +488,11 @@ struct UpscaleRecord: Codable, Equatable, Identifiable {
     var id: Int { 编号 }
 }
 struct UpscaleSeg: Codable, Equatable { var 段: Int; var 起帧: Int; var 止帧: Int; var 帧数: Int; var 时长: Double; var 平台时长: Double }
-struct UpscaleDerived: Codable, Equatable { var 模糊σ: Double; var 羽化σ: Double; var 入点: Int; var 出点: Int; var 帧数: Int; var 档位说明: String }
+struct UpscaleDerived: Codable, Equatable {
+    var 模糊σ: Double; var 羽化σ: Double; var 入点: Int; var 出点: Int; var 帧数: Int; var 档位说明: String
+    var 手涂指纹: String?
+    var 模糊已跟踪: Bool?
+}
 struct UpscaleEnv: Codable, Equatable { var 可用: Bool; var 问题: String? }
 struct UpscalePlan: Codable, Equatable {
     var 派生: UpscaleDerived
@@ -437,10 +503,46 @@ struct UpscalePlan: Codable, Equatable {
 }
 struct Plan: Codable, Equatable {
     var 平台: String
+    var 单段秒数: Double?
+    var 切分点: [Double]?
+    var 默认秒数: Double?
+    var 可选秒数: [Double]?
+    var 规格: String?
     var 导出框: Int
     var 放大倍数: Double
     var 段: [PlanSeg]
     var 警告: [String]
+}
+
+struct FacePersonSummary: Identifiable, Equatable, Hashable {
+    var 编号: Int
+    var 涂: Bool
+    var 帧范围: [Int]
+    var 大小: String?
+    var id: Int { 编号 }
+}
+
+struct FaceTrackPath: Identifiable, Equatable, Hashable {
+    var 编号: Int
+    var 涂: Bool
+    var 起: Int
+    var 椭圆: [[Double]]   // 每帧 [cx, cy, a, b]（原片像素）
+    var id: Int { 编号 }
+    func ellipse(at frame: Int) -> (cx: Double, cy: Double, a: Double, b: Double)? {
+        let idx = frame - 起
+        guard idx >= 0, idx < 椭圆.count, 椭圆[idx].count == 4 else { return nil }
+        let e = 椭圆[idx]
+        return (e[0], e[1], e[2], e[3])
+    }
+}
+
+struct QCSuspect: Identifiable, Equatable {
+    var id: String
+    var 种类: String
+    var 区域: String
+    var 峰值帧: Int
+    var 范围: [Int]
+    var 说明: String
 }
 
 struct ProxyStatus: Codable, Equatable {

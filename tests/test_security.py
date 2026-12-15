@@ -151,10 +151,10 @@ def test_ffmpeg_color_metadata_filter_injection(monkeypatch):
 
 def test_client_auto_reloads_rotated_token(monkeypatch):
     import httpx
-    from xiufu import __version__, client
+    from xiufu import API, CODE_HASH, __version__, client
     state = {'port': 47821, 'token': 'tok_old'}
     monkeypatch.setattr(client, '_state', lambda: dict(state))
-    monkeypatch.setattr(client, '_alive', lambda st: {'version': __version__, 'jobs_running': []} if st.get('token') == state['token'] else None)
+    monkeypatch.setattr(client, '_alive', lambda st: {'version': __version__, 'api': API, 'code_hash': CODE_HASH, 'jobs_running': []} if st.get('token') == state['token'] else None)
 
     def handler(request: httpx.Request):
         if request.headers.get('X-Xiufu-Token') != state['token']:

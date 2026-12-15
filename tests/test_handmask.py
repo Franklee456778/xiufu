@@ -274,3 +274,51 @@ def test_progress_with_tqdm_prefix(tmp_path, orig, fake_sam):
     n = N
     mids = [d for d, t in got if n < d < 4 * n]          # 抽帧之后、跟完之前的进度（以前全被当成日志行吞掉）
     assert mids and all(t == 4 * n for _, t in got)
+
+
+def test_hand_points_and_anchor_tether(tmp_path, orig, fake_sam):
+    """手动选跟踪点（正点 + 排除点）与光流锚点防跑飞栓绳：自动砍掉飞去旁人身上的孤岛与背景暴涨渗漏。"""
+    P = _proj(tmp_path, orig)
+    r = P.apply('hand_point_add', {'frame': 0, 'box': 1, 'color': '绿', 'point': [90, 80]})
+    b = r['颜色块']
+    assert r['新建'] and r['正点数'] == 1
+    P.apply('hand_point_add', {'frame': 0, 'block': b, 'point': [140, 80], 'neg': True})
+    a = hm.job_args(P, b, 'jpt')
+    assert a['提示'][0]['pos'] == [[90.0, 80.0]] and a['提示'][0]['neg'] == [[140.0, 80.0]]
+
+    # 构造 4 帧灰度纹理图 + 带飞散孤岛的遮罩 M，验证锚点防跑飞栓绳只保留锚点所在连通域
+    fdir = tmp_path / 'fdir'; fdir.mkdir()
+    for i in range(4):
+        im = np.full((120, 200), 40, np.uint8)
+        cv2.rectangle(im, (40 + i * 4, 40), (70 + i * 4, 70), 210, -1)
+        cv2.circle(im, (55 + i * 4, 55), 6, 90, -1)
+        cv2.imwrite(str(fdir / f'{i:05d}.jpg'), im)
+    M = np.zeros((4, 1, 120, 200), np.uint8)
+    for i in range(4):
+        M[i, 0, 40:70, 40 + i * 4:70 + i * 4] = 255       # 真实目标（跟锚点走）
+        if i >= 1:
+            M[i, 0, 10:35, 150:190] = 255                  # 跑飞到旁人身上的孤岛
+    fixed = hm._apply_anchor_tether(M, str(fdir), [[0, [55.0, 55.0]]], [], [0], say=lambda s: None)
+    assert fixed == 3
+    for i in range(1, 4):
+        assert M[i, 0, 55, 55 + i * 4] > 127              # 目标保留
+        assert M[i, 0, 20, 170] == 0                       # 飞散孤岛被彻底砍除
+
+
+def test_exclusion_point_first_without_green(tmp_path, orig, fake_sam):
+    """按住 ⇧ 点排除点不需要先有绿点：新建遮罩可以先点红点；只有红点时跟踪会提示再点绿点，补上绿点后正常出提示。"""
+    from xiufu.project import ProjectError
+    P = _proj(tmp_path, orig)
+    r = P.apply('hand_point_add', {'frame': 0, 'box': 1, 'color': '绿', 'point': [140, 80], 'neg': True})
+    b = r['颜色块']
+    assert r['新建'] and r['正点数'] == 0 and r['排除点数'] == 1
+    with pytest.raises(ProjectError, match='绿色跟踪点'):
+        hm.job_args(P, b, 'jneg')
+    P.apply('hand_point_add', {'frame': 0, 'block': b, 'point': [90, 80]})
+    a = hm.job_args(P, b, 'jneg2')
+    assert a['提示'][0]['pos'] == [[90.0, 80.0]] and a['提示'][0]['neg'] == [[140.0, 80.0]]
+    # 另一帧只点红点：不单独当提示帧，只当排除锚点
+    P.apply('hand_point_add', {'frame': 5, 'block': b, 'point': [30, 30], 'neg': True})
+    a = hm.job_args(P, b, 'jneg3')
+    assert [p['frame'] for p in a['提示']] == [0]
+    assert [5, [30.0 - a['裁切'][0], 30.0 - a['裁切'][1]]] in a['负锚点']

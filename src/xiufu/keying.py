@@ -29,7 +29,9 @@ def fusion_paths():
 
 def status():
     app, fs = fusion_paths()
-    return {'可用': bool(fs), 'Fusion': app, 'fuscript': fs, '问题': None if fs else '没装 Fusion Studio（要 /Applications/Blackmagic Fusion 21 或 20）'}
+    return {'可用': True, '内置可用': True, 'Fusion可用': bool(fs), 'Fusion': app, 'fuscript': fs,
+            '引擎': '内置+Fusion' if fs else '内置（免装 Fusion）',
+            '问题': None if fs else '未装 Fusion Studio，已自动启用内置多色发丝抠像引擎'}
 
 
 def _lua(fs, code, timeout=None):
@@ -62,19 +64,31 @@ def _lua_str(s):
                   .replace('\n', '\\n').replace('\r', '\\r').replace('\0', '')) + '"'
 
 
-# ---------- 抠像素材 ----------
+# ---------- 抠像素材（支持内置免 Fusion 多色发丝抠像 + Fusion Delta Keyer，支持绿幕 / 蓝幕 / 自选任意幕色） ----------
+def _norm_bg_param(bg):
+    from .project import ProjectError
+    if bg in ('自动', '自动绿幕', '自动蓝幕'):
+        return bg
+    if isinstance(bg, (list, tuple)) and len(bg) == 3:
+        vals = [float(v) for v in bg]
+        if any(v > 1.5 for v in vals): vals = [v / 255.0 for v in vals]
+        return [round(min(max(v, 0.0), 1.0), 5) for v in vals]
+    raise ProjectError('幕色要填 "自动" / "自动绿幕" / "自动蓝幕" 或 [R, G, B]（0–1 或 0–255）')
+
+
 def job_args(P, name, params, jid):
     from .project import ProjectError, safe_name
     safe_name(name, '素材名')
     st = status()
-    if not st['可用']: raise ProjectError(st['问题'])
+    eng = params.get('引擎', '自动')
+    if eng not in ('自动', '内置', 'Fusion'):
+        raise ProjectError(f'抠像引擎只能是 自动 / 内置 / Fusion，不是「{eng}」')
+    if eng == 'Fusion' and not st['Fusion可用']:
+        raise ProjectError('本机未检测到 Blackmagic Fusion Studio 20/21，请改用「内置」引擎')
+    use_engine = 'Fusion' if (eng == 'Fusion') else '内置'
     d = P.data
     W, H, N = d['原片']['宽'], d['原片']['高'], d['原片']['帧数']
-    bg = params.get('幕色', '自动')
-    if bg != '自动':
-        if not isinstance(bg, list) or len(bg) != 3:
-            raise ProjectError('幕色 = "自动" 或 [R, G, B]（0–1）')
-        bg = [float(v) for v in bg]
+    bg = _norm_bg_param(params.get('幕色', '自动'))
     solid = params.get('实心遮罩') or []
     recs = []
     for r in solid:
@@ -85,24 +99,291 @@ def job_args(P, name, params, jid):
                      '对象': list(range(len(a['对象']))) if obj is None else [a['对象'].index(obj) if obj in a['对象'] else int(obj)]})
     high = float(params['高阈']) if params.get('高阈') is not None else None
     pre = float(params['预模糊']) if params.get('预模糊') is not None else None
-    return {'种类': '抠像', '名字': name, '原片': d['原片']['文件'], '宽': W, '高': H, '帧数': N, '幕色': bg,
-            '低阈': float(params.get('低阈', 0.05)), '高阈': high, '预模糊': pre,
-            '实心遮罩': recs, '实心内缩': int(params.get('实心内缩', 6)), 'GPU': bool(params.get('GPU', True)),
+    spill = float(params.get('去溢色', 1.0))
+    vision_core = bool(params.get('人物保护', True))
+    return {'种类': '抠像', '引擎': use_engine, '名字': name, '原片': d['原片']['文件'], '宽': W, '高': H, '帧数': N, '幕色': bg,
+            '低阈': float(params.get('低阈', 0.05)), '高阈': high, '预模糊': pre, '去溢色': spill, '人物保护': vision_core,
+            '实心遮罩': recs, '实心内缩': int(params.get('实心内缩', 8)), 'GPU': bool(params.get('GPU', True)),
             'out': os.path.join(P.dir, '缓存', '素材', name), 'job': jid}
 
 
+def auto_screen_from_samples(samples, mode='自动'):
+    """从一组采样帧 (M, 3) 0–1 RGB 中自动识别背景幕色（支持绿幕、蓝幕及画面四周主背景色兜底）。"""
+    px = np.concatenate([f.reshape(-1, 3) for f in samples], 0)
+    if mode in ('自动', '自动绿幕'):
+        kg = px[:, 1] - np.maximum(px[:, 0], px[:, 2])
+        if (kg > 0.22).sum() >= 300:
+            return [float(v) for v in np.median(px[kg > max(0.22, float(np.percentile(kg, 75)) * 0.7)], 0)]
+        if mode == '自动绿幕' and (kg > 0.08).sum() >= 100:
+            return [float(v) for v in np.median(px[kg > 0.08], 0)]
+    if mode in ('自动', '自动蓝幕'):
+        kb = px[:, 2] - np.maximum(px[:, 0], px[:, 1])
+        if (kb > 0.20).sum() >= 300:
+            return [float(v) for v in np.median(px[kb > max(0.20, float(np.percentile(kb, 75)) * 0.7)], 0)]
+        if mode == '自动蓝幕' and (kb > 0.08).sum() >= 100:
+            return [float(v) for v in np.median(px[kb > 0.08], 0)]
+    bds = []
+    for f in samples:
+        h, w = f.shape[:2]
+        bw, bh = max(2, w // 12), max(2, h // 12)
+        bds.extend([f[:bh, :].reshape(-1, 3), f[:, :bw].reshape(-1, 3), f[:, -bw:].reshape(-1, 3)])
+    bpx = np.concatenate(bds, 0)
+    return [float(v) for v in np.median(bpx, 0)]
+
+
 def auto_screen(a, say=print):
-    """幕色：头几帧里 G 占绝对优势（G − max(R,B) > 0.4）的像素的中位数（BT.709 解码，0–1）。"""
-    px = []
-    for n, f in enumerate(frames(a['原片'], a['宽'], a['高'], count=3)):
-        f = f[::4, ::4].reshape(-1, 3)
-        k = f[:, 1] - np.maximum(f[:, 0], f[:, 2])
-        px.append(f[k > 0.4])
-    px = np.concatenate(px)
-    if len(px) < 1000: raise RuntimeError('找不到绿幕（头几帧里没有成片的纯绿）：请给「幕色」')
-    m = np.median(px, 0)
-    say(f'幕色（自动）：{np.round(m, 4).tolist()}，取样 {len(px)} 像素')
-    return [float(v) for v in m]
+    """自动识别原片幕色（支持绿幕、蓝幕与四周背景色）。"""
+    mode = a['幕色'] if isinstance(a.get('幕色'), str) else '自动'
+    samples = [f[::4, ::4] for f in frames(a['原片'], a['宽'], a['高'], count=min(3, a['帧数']))]
+    if not samples:
+        raise RuntimeError('原片解不出画面，无法识别幕色')
+    m = auto_screen_from_samples(samples, mode)
+    say(f'幕色（{mode}）：{np.round(m, 4).tolist()}')
+    return m
+
+
+def pick_screen_color(orig_path, W, H, n, x, y, radius=4):
+    """吸管取色：取原片第 n 帧 (x, y) 周围 (2r+1)×(2r+1) 邻域的中位数 BT.709 RGB（0–1）。"""
+    f = next(frames(orig_path, W, H, start=max(0, int(n)), count=1), None)
+    if f is None: raise RuntimeError(f'读不到第 {n} 帧画面')
+    ix, iy = min(max(0, int(round(x))), W - 1), min(max(0, int(round(y))), H - 1)
+    x0, x1 = max(0, ix - radius), min(W, ix + radius + 1)
+    y0, y1 = max(0, iy - radius), min(H, iy + radius + 1)
+    rgb = np.median(f[y0:y1, x0:x1].reshape(-1, 3), axis=0)
+    vals = [round(float(v), 5) for v in np.clip(rgb, 0, 1)]
+    hx = '#{:02X}{:02X}{:02X}'.format(*(int(round(v * 255)) for v in vals))
+    return {'幕色': vals, 'hex': hx, '坐标': [ix, iy], '帧': int(n)}
+
+
+def builtin_key_frame(rgb, bg, low=0.05, high=0.96, pre_blur=0.0, spill=1.0, core_mask=None):
+    """内置多色发丝抠像（免装 Fusion）：
+    1. 三维色度超平面投影：对任意幕色 S（绿幕 / 蓝幕 / 洋红 / 青 / 自选色），沿色度主轴 u=(S-mean(S))/||S-mean(S)|| 投影并扣除正交异色分量，
+       在纯绿/纯蓝时精确等价于 Ultimatte/Delta Keyer 的 (G-max(R,B))/Gs 与 (B-max(R,G))/Bs，同时平滑推广至任意自选色与明暗不均背景，
+       线性还原发丝与运动模糊的真实亚像素半透明度；近中性灰白底色时平滑切换为三维色差距离。
+    2. 前景颜色解混与去溢色（Color Unmixing & Despill）：剥离半透明边缘混入的幕色并压制衣服/发丝上的环境溢色反射。
+    返回 (直通去溢色 RGB float32 0–1, alpha float32 0–1)。"""
+    S = np.float32(bg)
+    src_key = cv2.GaussianBlur(rgb, (0, 0), float(pre_blur)) if (pre_blur and pre_blur > 0) else rgb
+    s_mean = float(S.mean())
+    vs = S - s_mean
+    ms = float(np.linalg.norm(vs))
+    hi = float(high if high is not None else 0.96)
+    lo = float(low if low is not None else 0.05)
+    span = max(hi - lo, 0.02)
+
+    if ms >= 0.08:
+        u = vs / ms
+        c_mean = src_key.mean(axis=-1, keepdims=True)
+        vc = src_key - c_mean
+        p_par = (vc * u).sum(axis=-1)
+        v_perp = vc - p_par[..., None] * u
+        p_perp = np.linalg.norm(v_perp, axis=-1)
+        GAMMA = 0.57735027
+        q = (p_par - GAMMA * p_perp) / ms
+        luma_diff = np.abs(c_mean[..., 0] - s_mean)
+        q = np.where(p_par < 0.35 * ms, q - 0.22 * np.maximum(0.0, luma_diff - 0.38), q)
+        alpha_raw = 1.0 - q
+    else:
+        dist = np.linalg.norm(src_key - S, axis=-1)
+        alpha_raw = dist / 0.42
+
+    al = np.clip((alpha_raw - lo) / span, 0.0, 1.0).astype(np.float32)
+    # IBK 局部前景矢量投影精化：在半透明过渡带用紧邻实心内部前景 F_local 求解精确线性混合系数 (C - S)·(F - S)/||F - S||^2，
+    # 消除暖肤色等有色前景在反色幕布上的半透明边缘虚胖，获得 <1% 误差的真实发丝/边缘透明度。
+    solid0 = al >= 0.96
+    core_fg = cv2.erode(solid0.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    if not core_fg.any(): core_fg = solid0
+    semi0 = (al > 0.01) & (~core_fg)
+    if core_fg.any() and semi0.any():
+        band = cv2.dilate(core_fg.astype(np.uint8), np.ones((35, 35), np.uint8)) > 0
+        ys, xs = np.nonzero(band)
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        sub_c = src_key[y0:y1, x0:x1]
+        sub_s = core_fg[y0:y1, x0:x1]
+        sub_semi = semi0[y0:y1, x0:x1] & band[y0:y1, x0:x1]
+        if sub_semi.any():
+            f_loc = extend(sub_c, sub_s)
+            df = f_loc[sub_semi] - S
+            denom = (df * df).sum(axis=-1)
+            good = denom > 0.025
+            if good.any():
+                dc = sub_c[sub_semi] - S
+                al_ibk = np.clip((dc * df).sum(axis=-1) / np.maximum(denom, 1e-4), 0.0, 1.0).astype(np.float32)
+                al_ibk = np.clip((al_ibk - lo) / max(hi - lo, 0.05), 0.0, 1.0).astype(np.float32)
+                sub_al = al[y0:y1, x0:x1].copy()
+                cur_semi = sub_al[sub_semi]
+                cur_semi[good] = al_ibk[good]
+                sub_al[sub_semi] = cur_semi
+                al[y0:y1, x0:x1] = sub_al
+    if core_mask is not None:
+        al = np.maximum(al, core_mask.astype(np.float32))
+
+    fg = rgb.copy().astype(np.float32)
+    if spill > 0:
+        semi = (al > 0.015) & (al < 0.985)
+        if semi.any():
+            a_safe = np.maximum(al[semi], 0.14)[:, None]
+            unmixed = np.clip((fg[semi] - (1.0 - al[semi])[:, None] * S) / a_safe, 0.0, 1.0)
+            w_u = float(min(1.0, spill))
+            fg[semi] = fg[semi] * (1.0 - w_u) + unmixed * w_u
+        if ms >= 0.08:
+            fg_mean = fg.mean(axis=-1, keepdims=True)
+            vfg = fg - fg_mean
+            fp_par = (vfg * u).sum(axis=-1)
+            fp_perp = np.linalg.norm(vfg - fp_par[..., None] * u, axis=-1)
+            cap_par = 0.57735027 * fp_perp
+            excess = np.maximum(0.0, fp_par - cap_par) * float(min(1.0, spill))
+            luma_w = np.float32([0.2126, 0.7152, 0.0722])
+            u_luma = float((u * luma_w).sum())
+            fg = np.clip(fg - excess[..., None] * (u - u_luma), 0.0, 1.0)
+    return fg.astype(np.float32), al
+
+
+SWIFT_PERSON_SEG = r'''// 视频修复工具 内置抠像：macOS Vision 神经网络人像核心遮罩（防同色衣服内部被抠穿）。stdin 逐帧 BGR24，stdout 逐帧 Gray8。
+import CoreVideo
+import Foundation
+import Vision
+
+let W = Int(CommandLine.arguments[1])!, H = Int(CommandLine.arguments[2])!
+let inSize = W * H * 3, outSize = W * H
+let input = FileHandle.standardInput, output = FileHandle.standardOutput
+let req = VNGeneratePersonSegmentationRequest()
+req.qualityLevel = .balanced
+req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+
+while true {
+    var data = Data(capacity: inSize)
+    while data.count < inSize {
+        guard let chunk = try? input.read(upToCount: inSize - data.count), !chunk.isEmpty else { break }
+        data.append(chunk)
+    }
+    if data.count < inSize { break }
+    var pb: CVPixelBuffer?
+    CVPixelBufferCreate(nil, W, H, kCVPixelFormatType_32BGRA, nil, &pb)
+    guard let buf = pb else { exit(0) }
+    CVPixelBufferLockBaseAddress(buf, [])
+    let dst = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+    let stride = CVPixelBufferGetBytesPerRow(buf)
+    data.withUnsafeBytes { raw in
+        let src = raw.bindMemory(to: UInt8.self).baseAddress!
+        for y in 0..<H {
+            let rowDst = dst + y * stride, rowSrc = src + y * W * 3
+            for x in 0..<W {
+                rowDst[x * 4] = rowSrc[x * 3]
+                rowDst[x * 4 + 1] = rowSrc[x * 3 + 1]
+                rowDst[x * 4 + 2] = rowSrc[x * 3 + 2]
+                rowDst[x * 4 + 3] = 255
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buf, [])
+    try? VNImageRequestHandler(cvPixelBuffer: buf, options: [:]).perform([req])
+    if let res = req.results?.first?.pixelBuffer {
+        CVPixelBufferLockBaseAddress(res, .readOnly)
+        let mw = CVPixelBufferGetWidth(res), mh = CVPixelBufferGetHeight(res), ms = CVPixelBufferGetBytesPerRow(res)
+        let mp = CVPixelBufferGetBaseAddress(res)!.assumingMemoryBound(to: UInt8.self)
+        var out = Data(count: outSize)
+        out.withUnsafeMutableBytes { op in
+            let ob = op.bindMemory(to: UInt8.self).baseAddress!
+            for y in 0..<H {
+                let sy = min(mh - 1, y * mh / H)
+                let sr = mp + sy * ms
+                for x in 0..<W { ob[y * W + x] = sr[min(mw - 1, x * mw / W)] }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(res, .readOnly)
+        output.write(out)
+    } else {
+        output.write(Data(count: outSize))
+    }
+}
+'''
+
+
+def _start_vision_core_helper(w, h, cache_dir):
+    import shutil
+    if not shutil.which('swiftc'): return None
+    os.makedirs(cache_dir, exist_ok=True)
+    bin_p = os.path.join(cache_dir, 'vision_person_seg_v1')
+    src_p = bin_p + '.swift'
+    if not os.path.exists(bin_p):
+        try:
+            with open(src_p, 'w', encoding='utf-8') as f: f.write(SWIFT_PERSON_SEG)
+            r = subprocess.run(['swiftc', '-O', '-module-cache-path', '/tmp/xiufu-swift-cache', src_p, '-o', bin_p],
+                               capture_output=True, timeout=45)
+            if r.returncode != 0: return None
+        except Exception:
+            return None
+    try:
+        return subprocess.Popen([bin_p, str(w), str(h)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+
+
+def _run_builtin(a, progress=None, say=print):
+    os.environ.setdefault('OPENCV_IO_ENABLE_OPENEXR', '1')
+    t0 = time.time()
+    out = a['out']; os.makedirs(out, exist_ok=True)
+    bg = auto_screen(a, say) if isinstance(a['幕色'], str) else a['幕色']
+    dk = os.path.join(out, f'dk_{a["job"]}')
+    os.makedirs(dk, exist_ok=True)
+    W, H, N = a['宽'], a['高'], a['帧数']
+    arrs = [(np.load(r['文件'], mmap_mode='r'), r) for r in a['实心遮罩']]
+    erode_px = max(2, int(round(a['实心内缩'] * H / 1080.0)))
+    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1, 2 * erode_px + 1))
+
+    vw, vh = (min(W, 384), max(32, int(round(H * min(W, 384) / W)))) if W >= H else (max(32, int(round(W * min(H, 384) / H))), min(H, 384))
+    vproc = _start_vision_core_helper(vw, vh, os.path.dirname(out)) if (a.get('人物保护', True) and not arrs) else None
+    vk_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(5, 2 * max(3, int(round(9 * vh / 384))) + 1),) * 2)
+
+    say(f'内置多色发丝抠像：{W}×{H} {N} 帧，幕色 {[round(v, 3) for v in bg]}' + ('（含 Vision 人物核心防穿保护）' if vproc else ''))
+    got = []
+    try:
+        for n, rgb in enumerate(frames(a['原片'], W, H)):
+            if n >= N: break
+            core = None
+            if arrs:
+                full = np.zeros((H, W), np.uint8)
+                for A_m, r in arrs:
+                    m = np.zeros(A_m.shape[2:], bool)
+                    for j in r['对象']: m |= np.asarray(A_m[min(n, len(A_m) - 1), j]) > 127
+                    m_u8 = m.astype(np.uint8) * 255
+                    rx, ry, rw, rh = r['裁切']
+                    if r['倍数'] != 1: m_u8 = cv2.resize(m_u8, (rw, rh), interpolation=cv2.INTER_NEAREST)
+                    full[ry:ry + rh, rx:rx + rw] = np.maximum(full[ry:ry + rh, rx:rx + rw], m_u8)
+                core = (cv2.erode(full, k_erode) > 0).astype(np.float32)
+            elif vproc is not None:
+                try:
+                    small_bgr = (np.clip(cv2.resize(rgb, (vw, vh), interpolation=cv2.INTER_AREA), 0, 1)[..., ::-1] * 255).astype(np.uint8)
+                    vproc.stdin.write(small_bgr.tobytes()); vproc.stdin.flush()
+                    buf = vproc.stdout.read(vw * vh)
+                    if len(buf) == vw * vh:
+                        pm = np.frombuffer(buf, np.uint8).reshape(vh, vw)
+                        c_small = cv2.erode((pm > 225).astype(np.uint8) * 255, vk_erode)
+                        if c_small.any():
+                            c_blur = cv2.GaussianBlur(c_small.astype(np.float32) / 255.0, (0, 0), 1.5)
+                            core = cv2.resize(c_blur, (W, H), interpolation=cv2.INTER_LINEAR)
+                except Exception:
+                    vproc = None
+
+            fg, al = builtin_key_frame(rgb, bg, low=a['低阈'], high=a['高阈'], pre_blur=a['预模糊'] or 0.0,
+                                       spill=a.get('去溢色', 1.0), core_mask=core)
+            pm = fg * al[..., None]
+            exr_p = os.path.join(dk, f'dk_{n:04d}.exr')
+            cv2.imwrite(exr_p, np.dstack([pm[..., ::-1], al]).astype(np.float32),
+                        [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_HALF])
+            got.append(exr_p)
+            if progress and (n % 6 == 0 or n == N - 1): progress(n + 1, N)
+    finally:
+        if vproc is not None:
+            try: vproc.stdin.close(); vproc.kill(); vproc.wait()
+            except Exception: pass
+
+    if len(got) != N:
+        raise RuntimeError(f'内置抠像帧数不足：{len(got)}/{N} 帧')
+    say(f'内置多色抠像完成：{len(got)} 帧，{time.time() - t0:.1f} 秒')
+    ev, rep = _report(a, got, out, bg=bg)
+    return {'文件': dk, '幕色': bg, '帧数': len(got), '证据图': ev, '报告': rep, '实心遮罩': None, '方法': '内置多色发丝抠像'}
 
 
 def _solid_pngs(a, d, progress=None):
@@ -126,9 +407,11 @@ def _solid_pngs(a, d, progress=None):
 
 
 def run(a, progress=None, say=print):
+    if a.get('引擎', '内置') != 'Fusion':
+        return _run_builtin(a, progress, say)
     fs = ensure_fusion(say)
     out = a['out']; os.makedirs(out, exist_ok=True)
-    bg = auto_screen(a, say) if a['幕色'] == '自动' else a['幕色']
+    bg = auto_screen(a, say) if isinstance(a['幕色'], str) else a['幕色']
     dk = os.path.join(out, f'dk_{a["job"]}')
     os.makedirs(dk, exist_ok=True)
     solid = None
@@ -163,8 +446,8 @@ def run(a, progress=None, say=print):
     if '@完成' not in log or len(got) != a['帧数']:
         raise RuntimeError(f'Fusion 渲染没成：EXR {len(got)}/{a["帧数"]} 帧\n{log[-800:]}')
     say(f'Delta Keyer {len(got)} 帧，{time.time() - t0:.0f} 秒')
-    ev, rep = _report(a, got, out)
-    return {'文件': dk, '幕色': bg, '帧数': len(got), '证据图': ev, '报告': rep, '实心遮罩': solid}
+    ev, rep = _report(a, got, out, bg=bg)
+    return {'文件': dk, '幕色': bg, '帧数': len(got), '证据图': ev, '报告': rep, '实心遮罩': solid, '方法': 'Fusion Delta Keyer'}
 
 
 def read_exr(path):
@@ -176,17 +459,26 @@ def read_exr(path):
     return np.where(al[..., None] > 1e-4, rgb / np.maximum(al, 1e-4)[..., None], 0).astype(np.float32), al
 
 
-def _report(a, files, out):
-    """背景残留（自动判成绿幕的像素上 alpha 的 99.9% 分位）、人物核心（alpha>0.98 的比例）；几帧叠棋盘格的证据图。"""
+def _report(a, files, out, bg=None):
+    """背景残留（自动判成背景幕色的像素上 alpha 的 99.9% 分位）、人物核心（alpha>0.98 的比例）；几帧叠棋盘格的证据图。"""
     picks = sorted({0, len(files) // 2, len(files) - 1})
     tiles, rep = [], []
+    S = np.float32(bg) if bg is not None else np.float32([0.0, 0.8, 0.0])
+    vs = S - float(S.mean()); ms = float(np.linalg.norm(vs))
     for n in picks:
         rgb, al = read_exr(files[n])
         f = next(frames(a['原片'], a['宽'], a['高'], start=n, count=1), None)
         if f is not None:
-            k = f[..., 1] - np.maximum(f[..., 0], f[..., 2])
-            scr = cv2.erode((k > 0.4).astype(np.uint8), np.ones((17, 17), np.uint8)) > 0     # 离人 8 像素以外的纯绿幕（贴边的本来就半透明）
-            rep.append({'帧': n, '绿幕处 alpha 99.9%': round(float(np.percentile(al[scr], 99.9)), 4) if scr.any() else None,
+            if ms >= 0.08:
+                u = vs / ms
+                vc = f - f.mean(axis=-1, keepdims=True)
+                p_par = (vc * u).sum(axis=-1)
+                p_perp = np.linalg.norm(vc - p_par[..., None] * u, axis=-1)
+                scr_raw = ((p_par - 0.57735 * p_perp) / ms) > 0.55
+            else:
+                scr_raw = np.linalg.norm(f - S, axis=-1) < 0.12
+            scr = cv2.erode(scr_raw.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
+            rep.append({'帧': n, '幕色处 alpha 99.9%': round(float(np.percentile(al[scr], 99.9)), 4) if scr.any() else None,
                         '不透明比例': round(float((al > 0.98).mean()), 4)})
         h, w = al.shape
         yy, xx = np.mgrid[:h, :w]

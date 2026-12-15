@@ -11,14 +11,14 @@ import argparse, asyncio, collections, datetime, glob, hmac, json, os, re, secre
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 
-from . import API, __version__, auto, depth, export, face, handmask, keying, naming, ops, platforms, proxy, reference, review, sam, solve, track, upscale
+from . import API, CODE_HASH, __version__, auto, depth, export, face, handmask, keying, naming, ops, platforms, proxy, reference, review, sam, solve, track, upscale
 from .client import STATE_DIR, STATE_FILE
 from .frames import block_alpha_png, cfg_hash, frame_png, luma_blocks
 from .project import ConflictError, LockedError, Project, ProjectError
 from .settings_import import import_settings
 from .tools import ffmpeg_status
 
-JOB_TYPES = ('measure', 'align', 'samples', 'full', 'export', 'proxy', 'track', 'auto', 'solve', 'asset', 'qc', 'pack', 'hand', 'preview', 'region_track', 'face', 'face_render', 'upscale')
+JOB_TYPES = ('measure', 'align', 'samples', 'full', 'export', 'proxy', 'track', 'auto', 'solve', 'asset', 'qc', 'pack', 'hand', 'preview', 'region_track', 'face', 'face_render', 'upscale', 'upscale_blur_track')
 # 任务的参数说明（/help 给智能体看；MCP 的通用转发工具 engine_job 靠它，软件加了新任务旧窗口也能用）
 JOB_DOC = {
     'measure': '老办法测量第 patch 个补丁（起点、空间映射、难帧）。args: patch=0, auto_apply=True',
@@ -38,6 +38,7 @@ JOB_DOC = {
     'upscale': '提升画质素材（给 Seedance 2.5 的 @视频1）：人头模糊 + 其余深度 / 全帧深度 / 原片，Depth-Anything-V2-Small（锁死，Apache-2.0）。'
                'args: params={路线, 模糊档 0–10（7 = σ5 @768 高）, 模糊σ, 羽化σ, 人头={来源: Vision|Haar, 配置}, 范围=[入点,出点], 深度, 平台, 编码}'
                '（不给的用工程里 upscale_set 存的设置）。出 提升画质/ZB_日期_镜号提升画质NN(_段).mp4 + _6帧验收.jpg + _报告.json，超过平台单条最长自动分段',
+    'upscale_blur_track': '转深度手涂模糊选区逐帧跟踪（特征点跟踪，每块手涂区单独跟、保持手涂形状；后面帧上补涂/擦 = 修正，可撤销）。args: 无（model 参数已不用，传了也忽略）',
     'auto': '只做自动求解（替换区、清晰度、调色、拼接），不重新认补丁。args: patch=0',
     'solve': '一键求解：认补丁或测量 → 自动求解。args: patch=0',
     'pack': '打包交接：工程外的原片、音频、素材拷进工程文件夹（原片/、音频/、素材外部/），路径改到里面，写 交接说明.md；之后整个文件夹拷给别人就能接着做。args: 无',
@@ -51,7 +52,7 @@ JOB_DOC = {
 
 
 # 任务跑完后引擎自己调用的记账命令：智能体不直接发（engine_cmd 会拒绝）
-INTERNAL_CMDS = {'upscale_record', 'face_apply', 'region_track_apply', 'export_record', 'version_add', 'measure_record', 'track_apply', 'hand_track_apply', 'solve_apply', 'auto_apply', 'settings_apply'}
+INTERNAL_CMDS = {'upscale_record', 'upscale_blur_track_apply', 'face_apply', 'region_track_apply', 'export_record', 'version_add', 'measure_record', 'track_apply', 'hand_track_apply', 'solve_apply', 'auto_apply', 'settings_apply'}
 
 
 def help_doc():
@@ -81,7 +82,28 @@ class Engine:
         self.cv = threading.Condition()
         self.listeners = set()
         self.procs = {}
+        self.agents = {}
+        self._agent_emit = {}
         threading.Thread(target=self._runner, daemon=True).start()
+
+    ACTION_NAMES = {
+        '/mcp/ping': '在线待命', '/project/status': '查看状态', '/project/get': '读取工程', '/project/create': '新建工程',
+        '/export/plan': '预览导出分段', '/upscale/plan': '预览转深度', '/frame': '查看帧画面', '/frame/compose': '查看合成帧',
+        '/help': '查询接口', '/qc/get': '读取审片', '/platforms': '查询平台',
+    }
+
+    def note_agent(self, source, action='', emit=True):
+        if not source or source == 'Peter': return
+        now = time.time()
+        label = self.ACTION_NAMES.get(action, action or '调用中')
+        prev = self.agents.get(source) or {}
+        if label == '在线待命' and prev.get('动作') and prev.get('动作') != '在线待命' and now - prev.get('时间戳', 0) < 30:
+            label = prev['动作']
+        self.agents[source] = {'时间': _stamp(), '时间戳': round(now, 1), '动作': label}
+        if emit and now - self._agent_emit.get(source, 0) >= 1.5:
+            self._agent_emit[source] = now
+            self.broadcast({'type': 'mcp_active', 'source': source, 'time': self.agents[source]['时间'],
+                            'ts': self.agents[source]['时间戳'], 'action': label})
 
     # ---------- 工程 ----------
     def open(self, dir):
@@ -96,6 +118,7 @@ class Engine:
         return P
 
     def cmd(self, dir, cmd, args, source, base_rev=None):
+        self.note_agent(source, cmd, emit=False)
         P = self.open(dir)
         with self.plocks[P.dir]:
             r = P.apply(cmd, args, source, base_rev)
@@ -109,6 +132,7 @@ class Engine:
 
     # ---------- 任务 ----------
     def submit(self, dir, type, args, source):
+        self.note_agent(source, type, emit=False)
         if type not in JOB_TYPES: raise ProjectError(f'没有这种任务：{type}（可选 {", ".join(JOB_TYPES)}）')
         ff = ffmpeg_status()
         if not ff['可用']: ff = ffmpeg_status(refresh=True)          # 可能刚装好
@@ -131,8 +155,11 @@ class Engine:
             wargs['色彩'] = color_of(o['文件'])
             tmp = os.path.join(P.dir, '导出', f'.tmp_{jid}.mp4')
             if type == 'face':
-                if args.get('box') is not None: P._box(d, args['box'])
-                wargs.update({'out_det': os.path.join(P.dir, '缓存', '人脸', f'检测_{jid}.json'), 'box': args.get('box'),
+                roi = None
+                if args.get('box') is not None:
+                    b = P._box(d, args['box'])
+                    roi = list(b['框'])
+                wargs.update({'out_det': os.path.join(P.dir, '缓存', '人脸', f'检测_{jid}.json'), 'box': args.get('box'), 'roi': roi,
                               'render': tmp if args.get('render') else None, 'outs': [tmp] if args.get('render') else []})
             else:
                 m = P.face_model()
@@ -152,10 +179,13 @@ class Engine:
         elif type == 'upscale':    # 参数、深度环境先核对，有问题马上报
             try: wargs = upscale.job_args(P, args.get('params') or {}, jid)
             except (upscale.UpscaleError, ValueError, TypeError, KeyError, OSError) as e: raise ProjectError(str(e))
+        elif type == 'upscale_blur_track':
+            try: wargs = upscale.blur_track_job_args(P, jid, model=args.get('model'))
+            except (upscale.UpscaleError, ValueError, TypeError, KeyError, OSError) as e: raise ProjectError(str(e))
         elif type == 'export':     # 先在这里检查、算好分段，有问题马上报，不进队列
             try:
                 ea = export.job_args(P, args.get('box'), args.get('platform'), args.get('in_frame'), args.get('out_frame'),
-                                     args.get('bitrate'))
+                                     args.get('bitrate'), args.get('max_sec'), args.get('cuts'))
             except (export.ExportError, ValueError) as e: raise ProjectError(str(e))
             wargs = {'args': ea, 'outs': [os.path.join(P.dir, '导出', f'.tmp_{jid}_{k + 1}.mp4') for k in range(len(ea['段']))]}
         elif type == 'pack':
@@ -322,8 +352,8 @@ class Engine:
             r['应用'] = self.cmd(P.dir, 'asset_add', {'name': w['名字'], 'file': r['文件'], 'crop': [0, 0, w['宽'], w['高']], 'kind': '抠像',
                                                        'ref': {'幕色': r['幕色'], '低阈': w['低阈'], '高阈': w['高阈'], '预模糊': w['预模糊'],
                                                                '实心遮罩': bool(w['实心遮罩'])},
-                                                       'gen': {'方法': 'Fusion Delta Keyer', '任务': job['id'], '证据图': os.path.relpath(r['证据图'], P.dir),
-                                                               '报告': r['报告']}}, src)
+                                                       'gen': {'方法': r.get('方法') or '内置多色发丝抠像', '任务': job['id'],
+                                                               '证据图': os.path.relpath(r['证据图'], P.dir), '报告': r['报告']}}, src)
         elif job['type'] == 'asset' and job['_w'].get('种类') == '替换区反推':
             w = job['_w']
             r['应用'] = self.cmd(P.dir, 'asset_add', {'name': w['名字'], 'file': r['文件'], 'crop': w['裁切'], 'objects': ['替换区'],
@@ -365,19 +395,28 @@ class Engine:
         elif job['type'] == 'track':
             r = {'应用': self.cmd(P.dir, 'track_apply', {'block': job['args']['block'], 'keys': r['关键帧'], 'info': r['跟踪']}, src),
                  '跟踪': r['跟踪']}
+        elif job['type'] == 'upscale_blur_track':
+            ap = self.cmd(P.dir, 'upscale_blur_track_apply', {
+                'file': r['文件'], 'crop': r['裁切'], 'frames_n': r['帧数'],
+                'method': r['方法'], 'fingerprint': r['指纹'],
+                'prompt_frames': r.get('提示帧'), 'elapsed': r.get('用时'),
+            }, src)
+            r = {'应用': ap, '方法': r['方法'], '用时': r.get('用时'), '提示帧': r.get('提示帧')}
         elif job['type'] == 'upscale':
             w = job['_w']
+            rt = w['设置']['路线']
             with self.plocks[P.dir]:
                 no = P.data['计数'].get('提升画质', 0) + 1
-                while any(os.path.exists(P.path(f'提升画质/{naming.upscale_name(P.data["镜号"], no, k)}'))
+                while any(os.path.exists(P.path(f'提升画质/{naming.upscale_name(P.data["镜号"], no, k, route=r0)}'))
+                          for r0 in ('人头模糊', '全帧深度', '原片')
                           for k in ([None] if len(r['段']) == 1 else range(1, len(r['段']) + 1))): no += 1
                 multi = len(r['段']) > 1
-                files = [f'提升画质/{naming.upscale_name(P.data["镜号"], no, k + 1 if multi else None)}' for k in range(len(r['段']))]
+                files = [f'提升画质/{naming.upscale_name(P.data["镜号"], no, k + 1 if multi else None, route=rt)}' for k in range(len(r['段']))]
                 for sg, f in zip(r['段'], files): os.replace(sg['文件'], P.path(f))
-                stem = P.path(f'提升画质/{naming.upscale_name(P.data["镜号"], no, None, "")}')
+                stem = P.path(f'提升画质/{naming.upscale_name(P.data["镜号"], no, None, "", route=rt)}')
                 os.replace(r['验收图'], stem + '_6帧验收.jpg')
                 with open(stem + '_报告.json', 'w', encoding='utf-8') as fh: json.dump(r['报告'], fh, ensure_ascii=False, indent=1)
-            rec = {'编号': no, '时间': _stamp(), '来源': src, '工程版本': job['rev'], '任务': job['id'], '路线': w['设置']['路线'],
+            rec = {'编号': no, '时间': _stamp(), '来源': src, '工程版本': job['rev'], '任务': job['id'], '路线': rt,
                    '范围': [w['派生']['入点'], w['派生']['出点']], '设置': w['设置'], '派生': w['派生'], '文件': files,
                    '验收图': os.path.relpath(stem + '_6帧验收.jpg', P.dir), '报告': os.path.relpath(stem + '_报告.json', P.dir)}
             self.cmd(P.dir, 'upscale_record', {'record': rec}, src)
@@ -437,6 +476,11 @@ class LocalOnly:
                                 'headers': [(b'content-type', b'text/plain')]})
                     await send({'type': 'http.response.body', 'body': reason.encode('ascii')})
                 return
+            if scope['type'] == 'http':
+                src = h.get('x-xiufu-source', '').strip()
+                path = scope.get('path', '')
+                if src and src != 'Peter' and path not in ('/cmd', '/job'):
+                    E.note_agent(src, path)
         await self.inner(scope, receive, send)
 
 app = FastAPI(title='视频修复工具 引擎', version=__version__)
@@ -457,9 +501,10 @@ def _guard(fn, *a, **k):
 
 @app.get('/health')
 def health():
-    return {'app': '视频修复工具', 'version': __version__, 'api': API, 'pid': os.getpid(), 'python': sys.executable,
+    return {'app': '视频修复工具', 'version': __version__, 'api': API, 'code_hash': CODE_HASH,
+            'pid': os.getpid(), 'python': sys.executable,
             'projects': list(E.projects), 'jobs_running': [j['id'] for j in E.jobs.values() if j['state'] == 'running'],
-            'ffmpeg': ffmpeg_status()}
+            'agents': E.agents, 'ffmpeg': ffmpeg_status()}
 
 
 @app.get('/tools/ffmpeg')
@@ -548,15 +593,16 @@ def ops_trust(b: dict = Body(...)):
             r = ops.trust_file(fp, sha, b.get('source', 'Peter'))
         except ops.OpError as e:
             raise ProjectError(str(e))
-        E.emit({'type': 'project_changed', 'dir': P.dir, 'rev': P.rev, 'cmd': 'op_trust', 'source': b.get('source', 'Peter')})
+        E.broadcast({'type': 'project', 'dir': P.dir, 'rev': P.rev, 'cmd': 'op_trust', 'source': b.get('source', 'Peter')})
         return r
     return _guard(f)
 
 
 @app.get('/export/plan')
-def export_plan(dir: str, box: int, platform: str, in_frame: int | None = None, out_frame: int | None = None):
+def export_plan(dir: str, box: int, platform: str, in_frame: int | None = None, out_frame: int | None = None,
+                max_sec: float | None = None, cuts: str = ''):
     def f():
-        try: return export.plan(E.open(dir), box, platform, in_frame, out_frame)
+        try: return export.plan(E.open(dir), box, platform, in_frame, out_frame, max_sec=max_sec, cuts=cuts or None)
         except (export.ExportError, ValueError) as e: raise ProjectError(str(e))
     return _guard(f)
 
@@ -593,6 +639,78 @@ def platform_specs():
 @app.get('/depth/status')
 def depth_status():
     return depth.status()
+
+
+@app.get('/keying/status')
+def keying_status():
+    return keying.status()
+
+
+@app.get('/keying/pick')
+def keying_pick(dir: str, n: int, x: float, y: float):
+    """画面吸管取色：在原片第 n 帧 (x, y) 处取 9×9 邻域中位数背景幕色（BT.709 0–1 RGB）。"""
+    def f():
+        P = E.open(dir); o = P.data['原片']
+        return keying.pick_screen_color(o['文件'], o['宽'], o['高'], n, x, y)
+    return _guard(f)
+
+
+@app.get('/keying/preview')
+def keying_preview(dir: str, n: int, screen: str = '自动', low: float = 0.05, high: float = 0.96,
+                   spill: float = 1.0, despill: float = 0.97, max_side: int = 800):
+    """单帧实时棋盘格抠像预览（<0.15s，免跑完整视频）：方便调绿幕/蓝幕/吸管颜色与阈值。"""
+    def f():
+        import cv2, numpy as np
+        from .compose import frames
+        P = E.open(dir); o = P.data['原片']
+        W, H = o['宽'], o['高']
+        im = next(frames(o['文件'], W, H, start=max(0, min(int(n), o['帧数'] - 1)), count=1), None)
+        if im is None: raise ProjectError(f'读不到第 {n} 帧')
+        if max(W, H) > max_side:
+            s = max_side / max(W, H)
+            im = cv2.resize(im, (max(2, int(round(W * s))), max(2, int(round(H * s)))), interpolation=cv2.INTER_AREA)
+        if screen in ('自动', '自动绿幕', '自动蓝幕'):
+            bg = keying.auto_screen_from_samples([im], screen)
+        else:
+            bg = keying._norm_bg_param([float(v) for v in screen.split(',')])
+        fg, al = keying.builtin_key_frame(im, bg, low=low, high=high, spill=spill)
+        fg, al = keying.finish_frame(fg, al, {'边缘仿色': despill})
+        h, w = al.shape
+        yy, xx = np.mgrid[:h, :w]
+        chk = np.where(((yy // 20 + xx // 20) % 2)[..., None] == 0, 0.22, 0.38).astype(np.float32)
+        comp = fg * al[..., None] + chk * (1.0 - al[..., None])
+        ok, b = cv2.imencode('.png', (np.clip(comp, 0, 1)[..., ::-1] * 255 + 0.5).astype(np.uint8))
+        return Response(b.tobytes(), media_type='image/png',
+                        headers={'X-Screen': ','.join(f'{v:.4f}' for v in bg)})
+    return _guard(f)
+
+
+@app.get('/mcp/ping')
+def mcp_ping(action: str = ''):
+    """MCP 子进程启动握手与保活心跳：让左下角实时显示当前在线并正在使用本工具的智能体。"""
+    return {'ok': True, 'agents': E.agents}
+
+
+@app.get('/connect/plan')
+def connect_plan(entry: str = ''):
+    from . import connect as conn
+    p = conn.plan(entry or conn.ENTRY)
+    now = time.time()
+    p['在线智能体'] = {k: {**v, '活跃': (now - v.get('时间戳', 0)) < 120} for k, v in E.agents.items()}
+    return p
+
+
+@app.post('/connect/apply')
+def connect_apply(b: dict = Body(...)):
+    from . import connect as conn
+    def f():
+        try:
+            r = conn.apply(b.get('target', 'all'), b.get('entry') or conn.ENTRY)
+        except RuntimeError as e:
+            raise ProjectError(str(e))
+        E.broadcast({'type': 'connect_changed'})
+        return {'结果': r, '计划': conn.plan(b.get('entry') or conn.ENTRY)}
+    return _guard(f)
 
 
 @app.post('/cmd')
@@ -674,8 +792,8 @@ _instant_cache, _instant_lock = {}, threading.Lock()
 
 
 @app.get('/frame/compose')
-def frame_compose(dir: str, n: int, raw: int = 0):
-    """第 n 帧按现在的设置合成好的样子（界面画完替换区马上看这一帧；raw=1 = 不调色、不调清晰度，看处理前）：
+def frame_compose(dir: str, n: int, raw: int = 0, ops: int = 1):
+    """第 n 帧按现在的设置合成好的样子（界面画完替换区马上看这一帧；raw=1 = 不调色、不调清晰度、不做工序，看处理前；ops=1 含已信任工序）：
     工作区大小的 PNG，位置在响应头 X-Rect（x,y,宽,高）。预扫过的任务按「去掉替换区修改的设置」缓存，第一次慢（增益+偏移要先看完全片），之后零点几秒。"""
     def f():
         import numpy as np, cv2
@@ -683,7 +801,8 @@ def frame_compose(dir: str, n: int, raw: int = 0):
         P = E.open(dir)
         cfg = P.compose_cfg()
         if cfg['出片'].get('方式') in ('YUV增量', '透明'): raise ProjectError(f'出片方式「{cfg["出片"]["方式"]}」不出即时画面')
-        cfg.pop('工序', None)
+        run_ops = bool(ops and not raw and cfg.get('工序') and not P.untrusted_ops())
+        if not run_ops: cfg.pop('工序', None)
         base = {**cfg, '补丁': [{k: v for k, v in p.items() if k not in ('替换区修改', '替换区跟踪')} for p in cfg['补丁']]}
         key = (P.dir, cfg_hash(base))
         with _instant_lock:
@@ -693,9 +812,9 @@ def frame_compose(dir: str, n: int, raw: int = 0):
                 T = 任务(base, say=lambda s: None); T.prepare()
                 _instant_cache[key] = T
             for Q, pc in zip(T.patches, cfg['补丁']): Q.set_edits(pc.get('替换区修改'), pc.get('替换区跟踪'), T.xs, T.ys)
-            im = T.compose_one(int(n), bool(raw))
+            im = T.compose_one(int(n), bool(raw), with_ops=run_ops)
         ok, b = cv2.imencode('.png', (np.clip(im, 0, 1)[..., ::-1] * 255 + 0.5).astype(np.uint8))
-        return Response(b.tobytes(), media_type='image/png', headers={'X-Rect': ','.join(map(str, T.ws))})
+        return Response(b.tobytes(), media_type='image/png', headers={'X-Rect': ','.join(map(str, T.ws)), 'X-Ops': '1' if run_ops else '0'})
     return _guard(f)
 
 
@@ -733,6 +852,15 @@ def face_paths(dir: str):
         if not P.data.get('人脸'): return {'人': [], '路径': []}
         m = P.face_model()
         return {'人': m.summary(), '路径': m.paths(), '版本': P.rev}
+    return _guard(f)
+
+
+@app.get('/upscale/blur_mask')
+def upscale_blur_mask(dir: str, n: int):
+    """转深度手涂模糊区第 n 帧的跟踪遮罩（8 位灰度 PNG + X-Crop 头，供界面实时预览逐帧跟着动的青色选区）。"""
+    def f():
+        png, crop = upscale.blur_mask_png(E.open(dir), n)
+        return Response(png, media_type='image/png', headers={'X-Crop': ','.join(map(str, crop))})
     return _guard(f)
 
 
@@ -787,15 +915,25 @@ def _free_port(start):
 
 def main():
     global E, SERVER_TOKEN
-    import uvicorn
+    import fcntl, uvicorn
+    from .client import cleanup_orphan_servers
     ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, default=47821)
     a = ap.parse_args()
-    port = _free_port(a.port)
-    SERVER_TOKEN = secrets.token_hex(32)
-    E = Engine()
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     try: os.chmod(STATE_DIR, 0o700)
     except OSError: pass
+    # 全局单实例锁：启动新后台前自动清掉任何残留的孤儿引擎进程，保证整台机器永远最多只有 1 个引擎持有工程 .lock
+    cleanup_orphan_servers(keep_pids=(os.getpid(),))
+    singleton_fd = open(os.path.join(STATE_DIR, 'server.lock'), 'a+')
+    try:
+        fcntl.flock(singleton_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        cleanup_orphan_servers(keep_pids=(os.getpid(),))
+        fcntl.flock(singleton_fd, fcntl.LOCK_EX)
+    singleton_fd.seek(0); singleton_fd.truncate(); singleton_fd.write(str(os.getpid())); singleton_fd.flush()
+    port = _free_port(a.port)
+    SERVER_TOKEN = secrets.token_hex(32)
+    E = Engine()
     tmp = STATE_FILE + '.tmp'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:

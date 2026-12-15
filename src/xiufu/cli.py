@@ -82,6 +82,8 @@ def main(argv=None):
     for n in ('plan', 'export'):
         a = sp.add_parser(n); a.add_argument('project'); a.add_argument('--box', type=int, required=True)
         a.add_argument('--platform', required=True, help='H3 / Flow / Seedance2.5（SD2.5）')
+        a.add_argument('--max-sec', type=float, default=None, help='单段最长秒数（0 = 整条不切分；不填按平台默认）')
+        a.add_argument('--cuts', default='', help='手动切分时间点（秒，多个用逗号隔开，如 "6" 或 "6,14"）')
         a.add_argument('--in', dest='in_frame', type=int); a.add_argument('--out', dest='out_frame', type=int)
         a.add_argument('--bitrate'); a.add_argument('--no-wait', action='store_true')
     a = sp.add_parser('samples'); a.add_argument('project'); a.add_argument('frames', nargs='*', type=int)
@@ -122,9 +124,10 @@ def main(argv=None):
             elif a.cmd == 'boxes': _p(C.get('/project/get', dir=a.project, path='导出框'))
             elif a.cmd == 'audio': _p(C.cmd(a.project, 'audio_set', {'file': a.file and os.path.abspath(a.file), 'start': a.start}))
             elif a.cmd == 'plan': _p(C.get('/export/plan', dir=a.project, box=a.box, platform=a.platform,
-                                           in_frame=a.in_frame, out_frame=a.out_frame))
+                                           in_frame=a.in_frame, out_frame=a.out_frame, max_sec=a.max_sec, cuts=a.cuts))
             elif a.cmd == 'export': _p(job('export', {'box': a.box, 'platform': a.platform, 'in_frame': a.in_frame,
-                                                      'out_frame': a.out_frame, 'bitrate': a.bitrate}))
+                                                      'out_frame': a.out_frame, 'bitrate': a.bitrate, 'max_sec': a.max_sec,
+                                                      'cuts': a.cuts or None}))
             elif a.cmd == 'proxy': _p(job('proxy', {}))
             elif a.cmd == 'upscale':
                 _p(C.get('/upscale/plan', dir=a.project, params=a.params) if a.plan else job('upscale', {'params': json.loads(a.params)}))

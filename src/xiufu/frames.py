@@ -2,7 +2,7 @@
 
 roi = (x, y, w, h) 原片坐标；max_side 控制返回图的长边（大图缩小，方便看图又省流量）。
 """
-import glob, json, os, subprocess
+import functools, glob, json, os, subprocess
 from fractions import Fraction
 import numpy as np, cv2
 
@@ -71,29 +71,52 @@ def cfg_hash(cfg):
     return hashlib.sha1(json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+@functools.lru_cache(maxsize=64)
+def _probe_luma(path, mtime, size):
+    """原片的像素格式和第一帧起点（同一个文件只问一次 ffprobe；文件改了 mtime/大小会变，自动重新问）。"""
+    pix = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of', 'csv=p=0',
+                          path], capture_output=True, text=True).stdout.split()[0]
+    return pix, video_start(path)
+
+
 def luma_blocks(proj, frames, target=160):
     """原片几帧解码器原样的亮度平面（不做范围、颜色转换），按 f×f 整块求平均（10 位码值），
-    给 Mac 程序核对它直接播原片时的帧号和引擎是否一致：同一帧两边结果应当完全相同。"""
+    给 Mac 程序核对它直接播原片时的帧号和引擎是否一致：同一帧两边结果应当完全相同。
+    连续的几帧只开一次 ffmpeg（定位到第一帧后接着往下解），不再每帧各开一次。"""
     import base64
     d = proj.data
     path, W, H, N = d['原片']['文件'], d['原片']['宽'], d['原片']['高'], d['原片']['帧数']
-    pix = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of', 'csv=p=0',
-                          path], capture_output=True, text=True).stdout.split()[0]
+    st = os.stat(path)
+    pix, t0 = _probe_luma(path, st.st_mtime, st.st_size)
     deep = any(t in pix for t in ('10', '12', '16'))
+    k = 2 if deep else 1
     f = max(1, W // target); tw, th = W // f, H // f
-    fps = float(Fraction(d['原片']['帧率'])); t0 = video_start(path)
+    fps = float(Fraction(d['原片']['帧率']))
+    want = sorted({n for n in frames if 0 <= n < N})
+    # 一帧原样输出的字节数（亮度平面在最前面）；认不出的像素格式就一帧一帧解（老办法）
+    plane = next((v for pre, v in (('yuv420', 1.5), ('yuvj420', 1.5), ('nv12', 1.5), ('nv21', 1.5), ('p010', 1.5), ('p016', 1.5),
+                                    ('yuv422', 2.0), ('yuvj422', 2.0), ('nv16', 2.0), ('p210', 2.0), ('yuv444', 3.0), ('yuvj444', 3.0),
+                                    ('gray', 1.0)) if pix.startswith(pre)), None)
+    frame_bytes = int(round(W * H * k * plane)) if plane else None
+    runs = []
+    for n in want:
+        if frame_bytes and runs and n == runs[-1][-1] + 1: runs[-1].append(n)
+        else: runs.append([n])
     out = []
-    for n in frames:
-        if not 0 <= n < N: continue
-        ss = ['-ss', f'{t0 + (n - 0.5) / fps:.6f}'] if n > 0 else []
-        b = subprocess.run(['ffmpeg', '-v', 'error', *ss, '-i', path, '-map', '0:v:0', '-frames:v', '1', '-f', 'rawvideo',
+    for run in runs:
+        n0 = run[0]
+        ss = ['-ss', f'{t0 + (n0 - 0.5) / fps:.6f}'] if n0 > 0 else []
+        b = subprocess.run(['ffmpeg', '-v', 'error', *ss, '-i', path, '-map', '0:v:0', '-frames:v', str(len(run)), '-fps_mode', 'passthrough', '-f', 'rawvideo',
                             '-pix_fmt', pix, '-'], capture_output=True).stdout
-        k = 2 if deep else 1
-        if len(b) < W * H * k: continue
-        y = np.frombuffer(b[:W * H * k], np.uint16 if deep else np.uint8).reshape(H, W).astype(np.float32)
-        if not deep: y *= 4
-        y = y[:th * f, :tw * f].reshape(th, f, tw, f).mean(axis=(1, 3)).astype(np.float32)
-        out.append({'n': n, 'y': base64.b64encode(y.tobytes()).decode()})
+        fs = W * H * k                      # 只取亮度平面
+        full = frame_bytes or len(b)
+        for i, n in enumerate(run):
+            seg = b[i * full:i * full + fs]
+            if len(seg) < fs: continue
+            y = np.frombuffer(seg, np.uint16 if deep else np.uint8).reshape(H, W).astype(np.float32)
+            if not deep: y *= 4
+            y = y[:th * f, :tw * f].reshape(th, f, tw, f).mean(axis=(1, 3)).astype(np.float32)
+            out.append({'n': n, 'y': base64.b64encode(y.tobytes()).decode()})
     return {'w': tw, 'h': th, 'f': f, 'frames': out}
 
 
@@ -128,7 +151,7 @@ def block_alpha_png(proj, block, n):
     """颜色块第 n 帧涂色的透明度（按遮罩涂 / 手画），裁切大小 8 位灰度 PNG 和裁切。"""
     from .handmask import Painter
     _, c = proj._block(proj.data, block)
-    if c.get('人脸'):
+    if c.get('人脸') not in (None, False):
         from . import face
         m = proj.face_model(); o = proj.data['原片']
         al, crop = face.Painter({'宽': o['宽'], '高': o['高'], '椭圆': {str(n): m.ells(int(n))}}).paint(int(n))

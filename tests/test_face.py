@@ -232,17 +232,17 @@ def test_engine_detect_export_render_undo(tmp_path, orig, fake_detector):
         # 界面取椭圆
         fp = cl.get('/face/paths', params={'dir': pdir}).json()
         assert len(fp['路径']) == 2 and fp['路径'][0]['起'] == 0 and len(fp['路径'][0]['椭圆']) == 24
-        # 导出 H3：两个人都涂；2 号不涂后只涂 1 号
+        # 导出 H3（框 320×180 放大 6 倍到 1920×1080）：两个人都涂；2 号不涂后只涂 1 号
         a = export.job_args(P, 1, 'H3')
         al = {n: x for n, _, x in export.painted_frames(a, say=lambda s: None)}
-        assert al[10][c['编号']][90 - 8, 60 + 10 + 30].round(3) == 1 and al[10][c['编号']][90 - 5, 250] == 1
+        assert al[10][c['编号']][450, 600].round(3) == 1 and al[10][c['编号']][510, 1500].round(3) == 1
         r = cmd('face_set', {'person': 2, 'paint': False})
         assert r['人'][0]['涂'] is False
         a = export.job_args(P, 1, 'H3')
         assert any('第 2 个人不涂' in w for w in a['警告'])
         _, img, al = next((x for x in export.painted_frames(a, say=lambda s: None) if x[0] == 10))
-        assert al[c['编号']][90 - 5, 250] == 0 and al[c['编号']][90 - 8, 100] == 1
-        assert np.abs(img[72, 100] - [0, 1, 0]).max() < 1e-6                      # 导出画面上纯绿
+        assert al[c['编号']][510, 1500] == 0 and al[c['编号']][450, 600].round(3) == 1
+        assert np.abs(img[450, 600] - [0, 1, 0]).max() < 1e-6                      # 导出画面上纯绿
         png, crop = block_alpha_png(P, c['编号'], 10)
         assert cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE).max() == 255 and crop[0] < 100 < crop[0] + crop[2]
         assert frame_png(P, 'paint', 10, max_side=400)[:4] == b'\x89PNG'
@@ -281,3 +281,27 @@ def test_vision_detector_runs(orig):
     """真 Vision：编得出、每帧一行（测试图里没有脸）。"""
     det = face.detect(orig, 320, 180, 24, say=lambda s: None)
     assert len(det) == 24 and all(isinstance(f, list) for f in det)
+
+
+def test_crowd_tracking_and_roi_filtering():
+    """多人密集场景 + 20 帧遮挡不掉轨不串号，且导出框 ROI 精确过滤框外人脸。"""
+    W, H, N = 1920, 1080, 80
+    # 5 个人肩并肩（间隔 120px，脸宽 70px），第 3 个人在第 25–44 帧（20 帧）短暂转头漏检
+    xs = [300, 420, 540, 660, 780]
+    det = []
+    for n in range(N):
+        f = []
+        for idx, x0 in enumerate(xs):
+            if idx == 2 and 25 <= n <= 44:
+                continue
+            f.append([x0 + 0.5 * n, 300 + (idx % 2) * 10, 70, 70, 0.9 - idx * 0.02])
+        det.append(f)
+    tracks = face.link(det, H)
+    assert len(tracks) == 5, f'期望 5 条连续轨迹，实际 {len(tracks)}'
+    m = face.Model({}, det, N, W, H)
+    # 遮挡中间第 35 帧仍保留全部 5 张脸的椭圆遮罩
+    assert len(m.ells(35)) == 5
+    # ROI 过滤测试：导出框只包住左边 2 个人
+    roi = [250, 250, 260, 200]
+    kept = [b for b in det[0] if face._box_intersects(b, roi)]
+    assert len(kept) == 2

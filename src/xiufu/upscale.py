@@ -19,7 +19,7 @@
   模糊 / 羽化 σ、平台时长、用时；6 帧验收图（均匀 6 帧 2×3，带帧号和秒数，和旧脚本同样式）
 缓存（工程/缓存/提升画质/）：深度（按原片 + 范围 + 解码 + 模型快照的指纹）、Haar 轨迹、人脸关键点。改模糊、羽化、归一化不用重跑深度。
 """
-import json, math, os, subprocess, time
+import hashlib, json, math, os, subprocess, time
 
 import numpy as np, cv2
 from scipy.ndimage import gaussian_filter1d
@@ -32,9 +32,10 @@ REF_H, REF_SIGMA, REF_LEVEL, REF_FEATHER = 768, 5.0, 7, 12.0     # 档 7 = σ5 @
 # Vision 脸框宽 → 头椭圆：半轴宽、高、中心上移、侧脸往后脑勺偏（× 脸框宽）。11-27 在 4场02镜上对着用户认可的旧 Haar 椭圆标定：
 # Haar 椭圆半轴 = 0.97–1.20 / 1.10–1.36 倍脸宽，上移 0.16–0.18，侧脸时中心往后脑勺偏 0.19–0.30（Vision 的 yaw 只给 0、±45°）。取偏大一点，宁可多盖
 HEAD = {'宽': 1.10, '高': 1.25, '上移': 0.17, '后偏': 0.24}
-DEFAULTS = {'路线': '人头模糊', '模糊档': 7, '模糊σ': None, '羽化σ': None, '人头': {'来源': 'Vision'}, '范围': None,
-            '深度': {'低分位': 2.0, '高分位': 92.0, '平滑': 15.0, '上限': 1.13}, '平台': 'Seedance2.5',
-            '编码': {'crf': 16, '预设': 'medium'}}
+DEFAULTS = {'路线': '人头模糊', '模糊档': 7, '模糊σ': None, '羽化σ': None, '人头': {'来源': 'Vision'}, '自动找脸': True,
+            '模糊笔画': [], '模糊跟踪': None, '自动跟踪手涂': True, '范围': None,
+            '深度': {'低分位': 2.0, '高分位': 92.0, '平滑': 15.0, '上限': 1.13},
+            '平台': 'Seedance2.5', '单段秒数': None, '切分点': None, '编码': {'crf': 16, '预设': 'medium'}}
 GRID_N, TILE_W = 6, 640
 WHOLE_GROW = 20.0     # 整头遮罩外扩（像素 @1080 高，按画面高度换算）：同 3场11镜手工补的 blur_head_11.py
 
@@ -105,6 +106,14 @@ def merged(saved, override=None):
     return s
 
 
+def blur_strokes_hash(strokes):
+    """手涂模糊笔画的稳定指纹（笔画或所在帧变了就变，用来判断模糊跟踪是否过期）。"""
+    if not strokes:
+        return ''
+    raw = json.dumps(strokes, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]
+
+
 def check(s, W, H, N):
     """核对设置，算出实际的 σ、范围。返回 (设置, 派生)。"""
     if s['路线'] not in ROUTES: raise UpscaleError(f'路线只能是 {" / ".join(ROUTES)}，不是「{s["路线"]}」')
@@ -126,8 +135,40 @@ def check(s, W, H, N):
         if g is not None and not (isinstance(g, (int, float)) and g >= 0): raise UpscaleError(f'人头.外扩 要是 ≥ 0 的像素数（@1080 高），不是 {g!r}')
     dp = s['深度']
     if not 0 <= dp['低分位'] < dp['高分位'] <= 100: raise UpscaleError('深度分位要 0 ≤ 低 < 高 ≤ 100')
+    s['自动找脸'] = bool(s.get('自动找脸', True))
+    s['自动跟踪手涂'] = bool(s.get('自动跟踪手涂', True))
+    if s.get('模糊笔画'):
+        from . import handmask as hm
+        normed = []
+        for st in s['模糊笔画']:
+            rng = st.get('范围') if isinstance(st, dict) else None
+            fr = st.get('帧') if isinstance(st, dict) else None
+            ns = hm.norm_stroke({k: v for k, v in st.items() if k not in ('范围', '帧')} if isinstance(st, dict) else st)
+            if fr is not None:
+                fi = int(fr)
+                if not 0 <= fi < N: raise UpscaleError(f'模糊笔画帧号 {fi} 不在原片 0–{N - 1} 里')
+                ns['帧'] = fi
+            if rng is not None:
+                ra, rb = int(rng[0]), int(rng[1])
+                if not 0 <= ra <= rb < N: raise UpscaleError(f'模糊笔画范围 {ra}–{rb} 不在原片 0–{N - 1} 里')
+                ns['范围'] = [ra, rb]
+            normed.append(ns)
+        s['模糊笔画'] = normed
+    else:
+        s['模糊笔画'] = []
+    fp = blur_strokes_hash(s['模糊笔画'])
+    bt = s.get('模糊跟踪')
+    if bt is not None and not isinstance(bt, dict):
+        s['模糊跟踪'] = None
+        bt = None
+    tracked_fresh = bool(bt and fp and bt.get('指纹') == fp and bt.get('文件') and bt.get('方法') == BLUR_TRACK_METHOD)
     platforms.name_of(s['平台'])
+    try:
+        s['单段秒数'] = platforms.norm_max_sec(s.get('单段秒数'))
+        s['切分点'] = platforms.norm_cuts(s.get('切分点'))
+    except ValueError as e: raise UpscaleError(str(e))
     return s, {'模糊σ': round(sb, 4), '羽化σ': round(sf, 4), '入点': a, '出点': b, '帧数': b - a + 1,
+               '手涂笔数': len(s['模糊笔画']), '手涂指纹': fp, '模糊已跟踪': tracked_fresh,
                '档位说明': (f'模糊档 {lv} → σ {sb:.2f}（{H} 高）' if s['模糊σ'] is None else f'直接给 σ {sb:.2f}（≈ 档 {sb / sigma_of(1, H):.1f}）')}
 
 
@@ -309,7 +350,8 @@ def job_args(P, override, jid, check_env=True):
         st = depth.status()
         if not st['可用']: raise UpscaleError(st['问题'])
     a, b = der['入点'], der['出点']
-    segs = platforms.seg_plan(a, b + 1, fps, s['平台'])
+    try: segs = platforms.seg_plan(a, b + 1, fps, s['平台'], max_sec=s.get('单段秒数'), cuts=s.get('切分点'))
+    except ValueError as e: raise UpscaleError(str(e))
     try: au = audio_source(d)
     except ExportError as e: raise UpscaleError(str(e))
     from .boxes import fps_fraction
@@ -341,12 +383,22 @@ def job_args(P, override, jid, check_env=True):
         if not os.path.exists(f): raise UpscaleError(f'人头.整头：素材文件不存在 {f}')
         g = float(hd['外扩']) if hd.get('外扩') is not None else WHOLE_GROW
         whole_head_info = {'名字': nm, '对象': oi, '文件': f, '裁切': [int(v) for v in rec['裁切']], '外扩': g * H / 1080.0, '外扩@1080': g}
+    if s['路线'] == '人头模糊' and not s.get('自动找脸', True) and not s.get('模糊笔画') and not hd.get('整头'):
+        warn.append('已关闭自动识别人头且尚未手涂模糊区：当前出片效果等同于全帧深度')
+    bt = s.get('模糊跟踪')
+    blur_track_info = None
+    if s['路线'] == '人头模糊' and bt and bt.get('文件') and bt.get('指纹') == der['手涂指纹'] and bt.get('方法') == BLUR_TRACK_METHOD:
+        bf = P.path(bt['文件'])
+        if os.path.exists(bf):
+            blur_track_info = {'文件': bf, '裁切': [int(v) for v in bt['裁切']], '方法': bt.get('方法', '光流'), '指纹': bt['指纹']}
     if au is None: warn.append('原片没有音轨，工程里也没设音频：@视频1 是无声的（Seedance 提升画质要声音的话先 audio_set）')
     return {'工程': P.dir, '原片': o['文件'], '宽': W, '高': H, '帧数': N, '帧率': fps, '色彩': col, '设置': s, '派生': der,
             '段': segs, '段音频': seg_audio, '音频直拷': whole, '镜号': d['镜号'], 'job': jid,
             '深度缓存': os.path.join(cdir, f'深度_{key}.npy'),
             '人头缓存': os.path.join(cdir, f'Haar_{key}_{_h(s["人头"].get("配置"))}.json') if (s.get('人头') or {}).get('来源') == 'Haar' else None,
             '关键点缓存': os.path.join(cdir, f'关键点_{depth.cache_key(o["文件"], 0, N - 1, col["矩阵"])}.json'),
+            '模糊跟踪': blur_track_info,
+            '模糊跟踪输出': os.path.join(cdir, f'模糊跟踪_{jid}.npy'),
             '整头': whole_head_info, '目录': os.path.join(P.dir, '提升画质'), 'outs': [os.path.join(P.dir, '提升画质', f'.tmp_{jid}_{k + 1}.mp4') for k in range(len(segs))],
             '警告': warn}
 
@@ -359,7 +411,7 @@ def plan(P, override=None):
     return {'设置': a['设置'], '派生': a['派生'],
             '段': [{'段': k + 1, '起帧': sa, '止帧': sb - 1, '帧数': sb - sa, '时长': round(float((sb - sa) / F), 3),
                    '平台时长': platforms.platform_seconds(sb - sa, a['帧率'], a['设置']['平台'])} for k, (sa, sb) in enumerate(a['段'])],
-            '规格': platforms.SPECS[platforms.name_of(a['设置']['平台'])]['说明'], '音频直拷': a['音频直拷'],
+            '规格': platforms.spec_text(a['设置']['平台'], a['设置'].get('单段秒数'), a['设置'].get('切分点')), '音频直拷': a['音频直拷'],
             '深度环境': depth.status(), '深度已缓存': os.path.exists(a['深度缓存']), '警告': a['警告']}
 
 
@@ -413,8 +465,12 @@ def run(a, progress=None, say=print):
     tick = lambda base: (lambda k, m: progress and progress(base + int(k * n / max(m, 1)), total))
     os.makedirs(a['目录'], exist_ok=True)
 
-    # 1. 人脸关键点（Vision，整条，缓存）：覆盖检查、睁眼、Vision 人头
-    det = eyes_detect(a['原片'], W, H, a['帧数'], col['矩阵'], a['关键点缓存'], tick(0), say)
+    # 1. 人脸关键点（Vision，整条，缓存）：覆盖检查、睁眼、Vision 人头（若路线=原片，或已显式关闭自动找脸则跳过）
+    auto_face = s.get('自动找脸', True)
+    if route != '原片' and (route != '人头模糊' or auto_face):
+        det = eyes_detect(a['原片'], W, H, a['帧数'], col['矩阵'], a['关键点缓存'], tick(0), say)
+    else:
+        det = [[] for _ in range(a['帧数'])]
 
     # 2. 深度（缓存）+ Haar 人头（同一遍解码，都在深度环境里跑）
     tracks, head_info = [], []
@@ -428,10 +484,14 @@ def run(a, progress=None, say=print):
                     haar=hd['配置'] if need_haar else None, haar_out=a['人头缓存'], do_depth=need_depth)
     say(f'深度：{"新算" if need_depth else "用缓存"}' + (f'，Haar：{"新算" if need_haar else "用缓存"}' if use_haar else '') + f'，到这里 {time.time() - t0:.0f} 秒')
     if route == '人头模糊':
-        if use_haar: tracks, head_info = haar_tracks(a['人头缓存'], n)
+        if not s.get('自动找脸', True):
+            tracks, head_info = [], []
+            say('人头：已关闭自动找脸（仅使用手涂模糊区 / 整头遮罩）')
+        elif use_haar: tracks, head_info = haar_tracks(a['人头缓存'], n)
         else: tracks, head_info = vision_tracks(det, A, B, W, H, a['帧数'], hd.get('人'), hd.get('椭圆'))
         if a.get('整头'): say(f'人头：并上整头遮罩「{a["整头"]["名字"]}」，外扩 {a["整头"]["外扩"]:.1f} 像素')
-        say('人头：' + '；'.join(f'{x.get("名字", x.get("编号"))} {x.get("检测到", x.get("检测帧数"))} 帧' for x in head_info))
+        if s.get('模糊笔画'): say(f'手涂模糊区：{len(s["模糊笔画"])} 笔')
+        if head_info: say('人头：' + '；'.join(f'{x.get("名字", x.get("编号"))} {x.get("检测到", x.get("检测帧数"))} 帧' for x in head_info))
 
     # 3. 归一化曲线
     raw = up = None
@@ -449,28 +509,69 @@ def run(a, progress=None, say=print):
     wh = a.get('整头') if route == '人头模糊' else None
     wh_arr = np.load(wh['文件'], mmap_mode='r') if wh else None
     wh_empty, wh_cov, wh_add = [], [], []
+    strokes = (s.get('模糊笔画') or []) if route == '人头模糊' else []
+    bt_info = a.get('模糊跟踪') if route == '人头模糊' else None
+    bt_arr = None
+    bt_crop = None
+    if route == '人头模糊' and strokes:
+        if bt_info and os.path.exists(bt_info['文件']):
+            bt_arr = np.load(bt_info['文件'], mmap_mode='r')
+            bt_crop = bt_info['裁切']
+            say(f'手涂模糊区：使用已跟踪逐帧遮罩（{bt_info.get("方法", "光流")}）')
+        elif s.get('自动跟踪手涂', True):
+            say('手涂模糊区尚未单独跟踪：自动启动逐帧跟踪以跟随画面运动…')
+            tr_res = track_blur({
+                '工程': a['工程'], '原片': a['原片'], '宽': W, '高': H, '帧数': a['帧数'], '帧率': fps,
+                '色彩': col, '笔画': strokes, '输出': a['模糊跟踪输出'], '入点': a['派生']['入点'], 'job': a['job']
+            }, progress=None, say=say)
+            bt_arr = np.load(tr_res['文件'], mmap_mode='r')
+            bt_crop = tr_res['裁切']
+    static_blur = None
+    ranged_strokes = []
+    if strokes and bt_arr is None:
+        from . import handmask as hm
+        st_whole = [st for st in strokes if not st.get('范围')]
+        ranged_strokes = [st for st in strokes if st.get('范围')]
+        if st_whole:
+            static_blur = (hm.draw(np.zeros((H, W), np.uint8), st_whole, [0, 0, W, H]) > 0).astype(np.float32)
     prev = None
     for i, im in enumerate(frames_u8(a['原片'], W, H, A, n, col['矩阵'])):
         if route == '原片':
             comp, mask, dg = im, None, None
         else:
             dg = depth_u8(up(raw[i]), lo_s[i], hi_s[i], cap)
+            paint_ex = static_blur
+            if bt_arr is not None:
+                fi = min(A + i, bt_arr.shape[0] - 1)
+                cx, cy, cw, ch = bt_crop
+                m_u8 = np.asarray(bt_arr[fi, 0])
+                if m_u8.shape != (ch, cw):
+                    m_u8 = cv2.resize(m_u8, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                paint_ex = np.zeros((H, W), np.float32)
+                paint_ex[cy:cy + ch, cx:cx + cw] = (m_u8 >= 128).astype(np.float32)
+            elif ranged_strokes:
+                from . import handmask as hm
+                active_st = [st for st in ranged_strokes if st['范围'][0] <= A + i <= st['范围'][1]]
+                if active_st:
+                    base_u8 = (static_blur * 255).astype(np.uint8) if static_blur is not None else np.zeros((H, W), np.uint8)
+                    paint_ex = (hm.draw(base_u8, active_st, [0, 0, W, H]) > 0).astype(np.float32)
             if wh:
                 ex, core = whole_head(wh, wh_arr, A + i, W, H)
                 if ex is None: wh_empty.append(A + i)
-                mask = head_mask(tracks, i, W, H, der['羽化σ'], ex)
+                comb_ex = ex if paint_ex is None else (paint_ex if ex is None else np.maximum(ex, paint_ex))
+                mask = head_mask(tracks, i, W, H, der['羽化σ'], comb_ex)
                 if core is not None:
                     wh_cov.append(float((mask[core] >= 0.5).mean()))
                     wh_add.append(int(((mask >= 0.5) & (head_mask(tracks, i, W, H, der['羽化σ']) < 0.5)).sum()) if i % 10 == 0 else None)
             else:
-                mask = head_mask(tracks, i, W, H, der['羽化σ']) if route == '人头模糊' else None
+                mask = head_mask(tracks, i, W, H, der['羽化σ'], paint_ex) if route == '人头模糊' else None
             comp = composite(im, dg, mask, der['模糊σ'])
             far = dg if mask is None else dg[mask < 0.01]
             means.append(float(far.mean()) if far.size else float('nan'))
             q = dg[::4, ::4].astype(np.int16)
             if prev is not None: dif.append(float(np.abs(q - prev).mean()))
             prev = q
-        if route == '人头模糊':
+        if route == '人头模糊' and auto_face:
             cv_ = coverage(det[A + i] if A + i < len(det) else [], mask)
             cov_all += cv_
             if any(c < 0.6 for c in cv_): leak.append(A + i)
@@ -509,11 +610,11 @@ def run(a, progress=None, say=print):
                       '说明': '跳变 = 深度区（人头外）平均灰度相邻两帧差（0–255）；> 3 一般能看出闪'}
     if route == '人头模糊':
         c = np.array(cov_all) if cov_all else np.zeros(0)
-        rep['人头'] = {'来源': hd.get('来源', 'Vision'), '每个': head_info,
+        rep['人头'] = {'来源': '手涂模糊区' if not auto_face else hd.get('来源', 'Vision'), '自动找脸': bool(auto_face), '每个': head_info,
                       'Vision 找到的脸': int(c.size), '脸被盖住比例中位': round(float(np.median(c)), 3) if c.size else None,
                       '脸被盖住比例最低': round(float(c.min()), 3) if c.size else None,
                       '漏脸帧数': len(leak), '漏脸帧': leak[:60],
-                      '说明': '漏脸 = 这一帧 Vision 找到的脸（置信度 ≥ 0.5）有一张被模糊盖住不到 60%'}
+                      '说明': '已关闭自动找脸（按手涂区域或整头遮罩保护）' if not auto_face else '漏脸 = 这一帧 Vision 找到的脸（置信度 ≥ 0.5）有一张被模糊盖住不到 60%'}
         if wh:
             ad = [v for v in wh_add if v is not None]
             rep['人头']['整头'] = {'素材': wh['名字'], '外扩@1080': wh['外扩@1080'], '外扩像素': round(wh['外扩'], 2),
@@ -539,3 +640,270 @@ def _h(obj):
 def _fps(fps):
     from .boxes import fps_fraction
     return fps_fraction(fps)
+
+
+# ---------- 手涂模糊保护区逐帧跟踪（特征点跟踪，保持手涂形状，纯 OpenCV / Apache-2.0） ----------
+# 做法：手涂区按连通块分开，每块在关键帧上找一组特征点（CLAHE 提暗部纹理），逐帧 LK 光流 + 前后向校验剔除坏点，
+# 每一帧都从「关键帧上的点 → 这一帧的点」直接求相似变换（平移 + 旋转 + 等比缩放），再把关键帧上的手涂形状变换过去。
+# 不像逐帧累乘变换、逐帧二值化那样越跟越偏；点掉了一半就在当前位置补点（反算回关键帧坐标）。
+# 不用 SAM 2：SAM 2 会把手涂区「吸」到它认为的物体边缘上（整张脸、整个头），手涂的眼睛/嘴巴这种局部形状保不住。
+TRACK_MAX_SIDE = 1280          # 跟踪用的画面长边（超过就缩小，省内存、提速）
+ANCHOR_TO_KEY = True
+BLUR_TRACK_METHOD = '特征点跟踪'   # 跟踪结果记的方法名；老算法（光流跟踪 / SAM）跟出来的结果算过期，要重跟
+_LK = dict(winSize=(21, 21), maxLevel=4, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+
+
+def _blur_strokes_by_frame(strokes, N, default_frame=0):
+    """手涂笔画按所在帧分组（老工程的笔画没记帧号的，算在入点那一帧）。"""
+    by_frame = {}
+    for st in strokes:
+        fi = st.get('帧')
+        fi = default_frame if fi is None else int(fi)
+        fi = min(max(0, fi), max(0, N - 1))
+        by_frame.setdefault(fi, []).append(st)
+    if not any(st.get('点') for sts in by_frame.values() for st in sts):
+        raise UpscaleError('手涂模糊区是空的，请先用画笔涂出要模糊的区域')
+    return dict(sorted(by_frame.items()))
+
+
+def _track_gray(rgb, sw, sh):
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if g.shape[1] != sw or g.shape[0] != sh:
+        g = cv2.resize(g, (sw, sh), interpolation=cv2.INTER_AREA)
+    return cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(g)
+
+
+def _blur_components(mask):
+    """手涂区拆成连通块（相隔 3 像素以内的笔画算一块），每块单独跟：眼睛和嘴巴在低头、转头时动得不一样。"""
+    m = (mask >= 128).astype(np.uint8)
+    joined = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    n, lab = cv2.connectedComponents(joined)
+    return [(((lab == i) & (m > 0)).astype(np.uint8) * 255) for i in range(1, n)]
+
+
+def _features(g, region, min_dist):
+    p = cv2.goodFeaturesToTrack(g, maxCorners=500, qualityLevel=0.001, minDistance=min_dist, mask=region, blockSize=5)
+    return np.zeros((0, 2), np.float32) if p is None else p.reshape(-1, 2).astype(np.float32)
+
+
+def _track_component(G, k, comp, step, stop):
+    """一块手涂区从第 k 帧往 step 方向跟到 stop（含）。返回 {帧: 关键帧→这一帧 的 2×3 相似变换}。"""
+    h, w = comp.shape
+    size = math.sqrt(max(1, int((comp > 0).sum())))
+    r = max(3, int(0.25 * size))                       # 特征点可以取在手涂区外面一圈（同一块皮肤），点更多更稳
+    S = cv2.dilate(comp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    md = max(2, int(size / 18))
+    P0 = _features(G[k], S, md)                         # 关键帧上的位置
+    K0 = P0.copy()                                      # 关键帧上的原始点（回锚用，不会被剔掉）
+    yy, xx = np.nonzero(comp)
+    xs0, xs1, ys0, ys1 = float(xx.min()), float(xx.max()), float(yy.min()), float(yy.max())
+    cur = P0.copy()
+    M = np.eye(2, 3, dtype=np.float32)
+    out = {k: M.copy()}
+    n0 = max(len(P0), 1)
+    prevM, vel, lost, max_coast = M.copy(), np.zeros(2, np.float32), 0, 24
+    i = k
+    while i != stop:
+        j = i + step
+        if len(cur) >= 3:
+            nx, st, _ = cv2.calcOpticalFlowPyrLK(G[i], G[j], cur.reshape(-1, 1, 2), None, **_LK)
+            bk, st2, _ = cv2.calcOpticalFlowPyrLK(G[j], G[i], nx, None, **_LK)
+            ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm(bk.reshape(-1, 2) - cur, axis=1) < 1.0)
+            P0, cur = P0[ok], nx.reshape(-1, 2)[ok]
+        solved = False
+        if len(P0) >= 4:
+            Mn, inl = cv2.estimateAffinePartial2D(P0, cur, method=cv2.RANSAC, ransacReprojThreshold=max(1.5, size / 40),
+                                                  maxIters=2000, confidence=0.995)
+            if Mn is not None and inl is not None and int(inl.sum()) >= 4:
+                keep = inl.ravel() == 1
+                P0, cur = P0[keep], cur[keep]
+                if 0.3 < math.hypot(float(Mn[0, 0]), float(Mn[1, 0])) < 3.0:   # 相对关键帧的缩放（推拉镜头可以很大）
+                    M = Mn.astype(np.float32); solved = True
+        if solved and len(P0) >= 8:
+            vel = M[:, 2] - prevM[:, 2]; lost = 0
+        else:                                           # 点几乎全丢了（被挡住）：按之前的速度往前推最多 1 秒，等目标露出来
+            lost += 1
+            if lost <= max_coast:
+                M = M.copy(); M[:, 2] += vel
+        prevM = M.copy()
+        # 回锚：关键帧上的原始点按现在的变换投过去，直接和关键帧画面比对（LK 以预测位置为初值）再求一次变换，消掉一路累积的漂移。
+        # 画面变化太大（转头、被挡）时对不上的点会被剔掉；剩得太少或和逐帧结果差太多就不用。
+        if ANCHOR_TO_KEY and len(K0) >= 8:
+            pred = (K0 @ M[:, :2].T + M[:, 2]).astype(np.float32)
+            inside = (pred[:, 0] >= 0) & (pred[:, 0] < w) & (pred[:, 1] >= 0) & (pred[:, 1] < h)
+            if inside.sum() >= 8:
+                kk, pp = K0[inside], pred[inside]
+                ref, st3, _ = cv2.calcOpticalFlowPyrLK(G[k], G[j], kk.reshape(-1, 1, 2), pp.reshape(-1, 1, 2).copy(),
+                                                       winSize=(21, 21), maxLevel=2, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                                                       criteria=_LK['criteria'])
+                ref = ref.reshape(-1, 2)
+                good = (st3.ravel() == 1) & (np.linalg.norm(ref - pp, axis=1) < max(2.0, size / 25))
+                if good.sum() >= max(8, 0.3 * inside.sum()):
+                    Ma, ia = cv2.estimateAffinePartial2D(kk[good], ref[good], method=cv2.RANSAC, ransacReprojThreshold=1.5)
+                    if Ma is not None and ia is not None and int(ia.sum()) >= 8:
+                        corners = np.array([[xs0, ys0], [xs1, ys0], [xs0, ys1], [xs1, ys1]], np.float32)
+                        dev = np.abs((corners @ Ma[:, :2].T + Ma[:, 2]) - (corners @ M[:, :2].T + M[:, 2])).max()
+                        if dev < max(3.0, size / 12):
+                            M = Ma.astype(np.float32)
+        # 点不够了（被挡、出画、转头）就在这一帧的位置补点
+        if len(P0) < max(12, 0.5 * n0):
+            new = _features(G[j], cv2.warpAffine(S, M, (w, h), flags=cv2.INTER_NEAREST), md)
+            if len(new) and len(cur):
+                dist = np.min(np.linalg.norm(new[:, None] - cur[None], axis=2), axis=1)
+                new = new[dist > md]
+            if len(new):
+                Mi = cv2.invertAffineTransform(M)
+                back = (new @ Mi[:, :2].T + Mi[:, 2]).astype(np.float32)
+                # 新点反算回关键帧，在关键帧画面上核一下是不是同一处（挡在前面的东西、背景对不上，不要）
+                chk, st4, _ = cv2.calcOpticalFlowPyrLK(G[j], G[k], new.reshape(-1, 1, 2), back.reshape(-1, 1, 2).copy(),
+                                                       winSize=(21, 21), maxLevel=2, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                                                       criteria=_LK['criteria'])
+                ok = (st4.ravel() == 1) & (np.linalg.norm(chk.reshape(-1, 2) - back, axis=1) < max(2.0, size / 25))
+                new, back = new[ok], back[ok]
+            if len(new):
+                P0 = np.vstack([P0, back])
+                cur = np.vstack([cur, new])
+                n0 = max(n0 * 0.9, len(P0))
+        out[j] = M.copy()
+        i = j
+    return out
+
+
+def _propagate_mask(G, k, mask, step, stop):
+    """第 k 帧的遮罩（跟踪尺寸）往 step 方向跟到 stop（含）→ {帧: uint8 遮罩}。"""
+    h, w = mask.shape
+    res = {}
+    for comp in _blur_components(mask):
+        for fi, M in _track_component(G, k, comp, step, stop).items():
+            m = cv2.warpAffine(comp, M, (w, h), flags=cv2.INTER_LINEAR)
+            res[fi] = m if fi not in res else np.maximum(res[fi], m)
+    if not res:
+        z = np.zeros_like(mask)
+        rng = range(k, stop + step, step)
+        res = {fi: z for fi in rng}
+    return res
+
+
+def _optical_flow_track_blur(orig, W, H, N, matrix, by_frame, out_npy, progress=None, say=print):
+    """手涂模糊区逐帧跟踪。by_frame = {帧: [笔画]}：第一个提示帧画的是形状；之后的提示帧是在跟过去的形状上补涂/擦（修正）。
+    返回裁切 [x, y, w, h]（全片所有帧遮罩的外接框），遮罩存成 (帧, 1, 高, 宽) uint8。"""
+    from . import handmask as hm
+    sc = min(1.0, TRACK_MAX_SIDE / max(W, H))
+    sw, sh = max(16, int(round(W * sc))), max(16, int(round(H * sc)))
+    say(f'手涂模糊区跟踪（特征点）：{W}×{H}（跟踪尺寸 {sw}×{sh}），{N} 帧，提示帧 {list(by_frame)}')
+    G = []
+    for idx, rgb in enumerate(frames_u8(orig, W, H, 0, N, matrix)):
+        G.append(_track_gray(rgb, sw, sh))
+        if progress and idx % 8 == 0: progress(idx + 1, N * 2)
+    n_real = len(G)
+    if n_real == 0: raise UpscaleError('解码原片失败，无法跟踪手涂模糊区')
+    keys = [k for k in by_frame if k < n_real] or [0]
+    if keys == [0] and 0 not in by_frame:
+        by_frame = {0: [st for sts in by_frame.values() for st in sts]}
+
+    def draw_small(base_small, sts):
+        full = cv2.resize(base_small, (W, H), interpolation=cv2.INTER_LINEAR) if base_small is not None else np.zeros((H, W), np.uint8)
+        full = hm.draw(np.where(full >= 128, 255, 0).astype(np.uint8), sts, [0, 0, W, H])
+        return cv2.resize(full, (sw, sh), interpolation=cv2.INTER_AREA)
+
+    kmask = {keys[0]: draw_small(None, by_frame[keys[0]])}
+    if not (kmask[keys[0]] >= 128).any(): raise UpscaleError(f'第 {keys[0]} 帧的手涂模糊区是空的（擦光了），请重新画')
+    spans = {}
+    for ka, kb in zip(keys, keys[1:]):                  # 跟到下一个提示帧，在跟过去的形状上应用那一帧的补涂/擦
+        fw = _propagate_mask(G, ka, kmask[ka], 1, kb)
+        kmask[kb] = draw_small(fw[kb], by_frame[kb])
+        spans[(ka, kb)] = fw
+    out = [None] * n_real
+    for fi, m in (_propagate_mask(G, keys[0], kmask[keys[0]], -1, 0).items() if keys[0] > 0 else [(0, kmask[0])]):
+        out[fi] = m
+    for (ka, kb), fw in spans.items():                  # 两个提示帧之间：前一个往后跟、后一个往前跟，按距离交叉过渡
+        bk = _propagate_mask(G, kb, kmask[kb], -1, ka)
+        span = max(1, kb - ka)
+        for fi in range(ka, kb + 1):
+            t = (fi - ka) / span
+            out[fi] = (fw[fi].astype(np.float32) * (1 - t) + bk[fi].astype(np.float32) * t).astype(np.uint8)
+    out[keys[-1]] = kmask[keys[-1]]
+    if keys[-1] < n_real - 1:
+        for fi, m in _propagate_mask(G, keys[-1], kmask[keys[-1]], 1, n_real - 1).items():
+            out[fi] = m
+    if progress: progress(int(N * 1.6), N * 2)
+    # 放回原片尺寸，取所有帧的外接框作裁切（不用事先猜人会走多远）
+    ys0, ys1, xs0, xs1 = sh, 0, sw, 0
+    for m in out:
+        if m is None: continue
+        yy, xx = np.nonzero(m >= 128)
+        if len(yy):
+            ys0, ys1, xs0, xs1 = min(ys0, yy.min()), max(ys1, yy.max()), min(xs0, xx.min()), max(xs1, xx.max())
+    if ys1 < ys0:
+        crop = [0, 0, 2, 2]
+    else:
+        pad = 4
+        x0 = max(0, int(math.floor(xs0 / sc)) - pad) // 2 * 2; y0 = max(0, int(math.floor(ys0 / sc)) - pad) // 2 * 2
+        x1 = min(W, -(-(int(math.ceil((xs1 + 1) / sc)) + pad) // 2) * 2); y1 = min(H, -(-(int(math.ceil((ys1 + 1) / sc)) + pad) // 2) * 2)
+        crop = [x0, y0, max(2, x1 - x0), max(2, y1 - y0)]
+    cx, cy, cw, ch = crop
+    os.makedirs(os.path.dirname(out_npy), exist_ok=True)
+    arr = np.lib.format.open_memmap(out_npy + '.tmp.npy', mode='w+', dtype=np.uint8, shape=(n_real, 1, ch, cw))
+    for fi, m in enumerate(out):
+        if m is None: continue
+        full = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR) if (sw, sh) != (W, H) else m
+        arr[fi, 0] = np.where(full[cy:cy + ch, cx:cx + cw] >= 128, 255, 0).astype(np.uint8)
+    arr.flush(); del arr
+    os.replace(out_npy + '.tmp.npy', out_npy)
+    if progress: progress(N * 2, N * 2)
+    return crop
+
+
+def blur_track_job_args(P, jid, model=None):
+    """转深度「手涂模糊区」逐帧跟踪任务参数。"""
+    d = P.data
+    o = d['原片']; W, H, N, fps = o['宽'], o['高'], o['帧数'], o['帧率']
+    saved = (d.get('提升画质') or {}).get('设置')
+    s = merged(saved)
+    s, der = check(s, W, H, N)
+    strokes = s.get('模糊笔画') or []
+    if not strokes:
+        raise UpscaleError('还没有手涂模糊区：请先在画面上用画笔涂出要模糊的区域')
+    cdir = os.path.join(P.dir, '缓存', '提升画质')
+    os.makedirs(cdir, exist_ok=True)
+    return {
+        '工程': P.dir, '原片': o['文件'], '宽': W, '高': H, '帧数': N, '帧率': fps,
+        '色彩': color_of(o['文件']), '笔画': strokes, '指纹': der['手涂指纹'],
+        '入点': der['入点'], 'job': jid,
+        '输出': os.path.join(cdir, f'模糊跟踪_{jid}.npy'),
+    }
+
+
+def track_blur(a, progress=None, say=print):
+    """执行转深度手涂模糊区逐帧跟踪（特征点跟踪，保持手涂形状）。"""
+    t0 = time.time()
+    W, H, N = a['宽'], a['高'], a['帧数']
+    strokes = a['笔画']
+    fp = a.get('指纹') or blur_strokes_hash(strokes)
+    by_frame = _blur_strokes_by_frame(strokes, N, default_frame=a.get('入点', 0))
+    out_npy = a['输出']
+    crop = _optical_flow_track_blur(a['原片'], W, H, N, a['色彩']['矩阵'], by_frame, out_npy, progress=progress, say=say)
+    dt = round(time.time() - t0, 1)
+    method = BLUR_TRACK_METHOD
+    say(f'手涂模糊区跟踪完成（{method}，用时 {dt} 秒）')
+    return {'文件': out_npy, '裁切': crop, '帧数': N, '方法': method, '指纹': fp,
+            '提示帧': sorted(by_frame), '用时': dt}
+
+
+def blur_mask_png(P, n):
+    """界面实时预览第 n 帧的转深度手涂模糊跟踪遮罩（8 位灰度 PNG + 裁切 [x, y, w, h]）。"""
+    d = P.data
+    s = (d.get('提升画质') or {}).get('设置') or {}
+    bt = s.get('模糊跟踪')
+    if not bt or not bt.get('文件'):
+        raise UpscaleError('尚未跟踪手涂模糊区')
+    f = P.path(bt['文件'])
+    if not os.path.exists(f):
+        raise UpscaleError('模糊跟踪遮罩文件不存在，请重新跟踪')
+    arr = np.load(f, mmap_mode='r')
+    idx = min(max(0, int(n)), arr.shape[0] - 1)
+    m = np.asarray(arr[idx, 0], np.uint8)
+    ok, buf = cv2.imencode('.png', m, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise UpscaleError('编码遮罩预览图失败')
+    return buf.tobytes(), [int(v) for v in bt['裁切']]

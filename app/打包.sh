@@ -3,9 +3,10 @@
 # 默认生成在 03-工具/视频修复工具/视频修复工具.app（不进 git）；引擎位置写进 Info.plist 的 XiufuEnginePath
 # 开发测试用另一个路径和标识（如 com.peter.xiufu.dev），和用户正在用的那份互不干扰（共用同一个引擎）
 set -e
+set -o pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
-swift build -c release 2>&1 | grep -Ev "^\[|^Building|^Compiling|^Write" || true
+swift build -c release 2>&1 | { grep -Ev "^\[|^Building|^Compiling|^Write" || true; }
 BIN="$(swift build -c release --show-bin-path)/XiufuApp"
 [ -x "$BIN" ] || { echo "编译失败"; exit 1; }
 APP="${1:-$ROOT/视频修复工具.app}"; BID="${2:-com.peter.xiufu}"

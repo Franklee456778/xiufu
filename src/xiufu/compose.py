@@ -120,7 +120,7 @@ class 补丁:
         self.segs = []
         for s in cfg['段']:
             pw, ph, pn = probe(s['文件'])
-            self.segs.append(dict(path=s['文件'], st=s['起点'], w=pw, h=ph, n=pn))
+            self.segs.append(dict(path=s['文件'], st=s['起点'], w=pw, h=ph, n=pn, fmap=s.get('帧映射')))
         t = cfg['变换']
         a = np.deg2rad(t.get('旋转', 0.0)); c, sn = t['缩放'] * np.cos(a), t['缩放'] * np.sin(a)
         self.t = t
@@ -135,8 +135,16 @@ class 补丁:
             else:
                 self.Ms.append(self.M)
         self.interp = {'cubic': cv2.INTER_CUBIC, 'area': cv2.INTER_AREA, 'linear': cv2.INTER_LINEAR}[cfg.get('插值', 'cubic')]
-        self.alpha = self._alpha(xs, ys)
-        self.alpha_max = self.alpha           # 全段最大（审片定区域用）；有「只改一段」的修改时比 alpha 大
+        self._ws_origin = (X0, Y0)
+        self._ext_mask = cfg.get('_替换区遮罩')
+        self._ext_arr = np.load(self._ext_mask['文件'], mmap_mode='r') if self._ext_mask else None
+        if self._ext_arr is not None:
+            self.alpha = self._ext_alpha_frame(0)
+            mx = np.asarray(self._ext_arr[:, self._ext_mask['对象']]).max(0)
+            self.alpha_max = self._place_ext_u8(mx)
+        else:
+            self.alpha = self._alpha(xs, ys)
+            self.alpha_max = self.alpha       # 全段最大（审片定区域用）；有「只改一段」的修改时比 alpha 大
         self.inside = None                    # 有替换区修改时：整段的替换区（二值，羽化之前）
         self.groups = []                      # 只改一段的修改：[(起, 止, alpha)]
         self.tracked = []                     # 跟着人动的修改：[(遮罩数组, 偏移 x, 偏移 y, 擦)]
@@ -154,9 +162,32 @@ class 补丁:
         """换成新的替换区修改（界面即时看效果：缓存的任务不重新预扫，只重算替换区）。"""
         self.cfg = {**{k: v for k, v in self.cfg.items() if k not in ('替换区修改', '替换区跟踪')},
                     **({'替换区修改': edits} if edits else {}), **({'替换区跟踪': tracks} if tracks else {})}
-        self.alpha = self._alpha(xs, ys); self.alpha_max = self.alpha; self.inside = None; self.groups = []; self.tracked = []
+        if self._ext_arr is not None:
+            self.alpha = self._ext_alpha_frame(0)
+            mx = np.asarray(self._ext_arr[:, self._ext_mask['对象']]).max(0)
+            self.alpha_max = self._place_ext_u8(mx)
+        else:
+            self.alpha = self._alpha(xs, ys); self.alpha_max = self.alpha
+        self.inside = None; self.groups = []; self.tracked = []
         if edits or tracks: self._edits(xs, ys)
         self.ref = self._ref(xs, ys)
+
+    def _place_ext_u8(self, u8):
+        """外部软遮罩单帧 uint8 → 工作区大小 (H, W, 1) float32。"""
+        W, H = self.size; X0, Y0 = self._ws_origin
+        cx, cy, cw, ch = self._ext_mask['裁切']
+        m = np.asarray(u8, dtype=np.float32) / 255.0
+        if m.shape != (ch, cw): m = cv2.resize(m, (cw, ch), interpolation=cv2.INTER_LINEAR)
+        out = np.zeros((H, W), np.float32)
+        ox, oy = cx - X0, cy - Y0
+        x0, y0 = max(0, ox), max(0, oy)
+        x1, y1 = min(W, ox + cw), min(H, oy + ch)
+        if x1 > x0 and y1 > y0: out[y0:y1, x0:x1] = m[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+        return out[..., None]
+
+    def _ext_alpha_frame(self, n):
+        idx = min(max(int(n), 0), len(self._ext_arr) - 1)
+        return self._place_ext_u8(self._ext_arr[idx, self._ext_mask['对象']])
 
     # 替换区：若干矩形，矩形内 alpha=1，向外按羽化宽度余弦过渡到 0；多个矩形取最大（台阶形）
     def _alpha(self, xs, ys):
@@ -180,8 +211,12 @@ class 补丁:
         f = self.cfg.get('羽化', 6)
         f = float(min(f)) if isinstance(f, (tuple, list)) else float(f)
         base = np.zeros((H, W), np.uint8)
-        for x0, y0, x1, y1 in self.cfg['替换区']:
-            base[np.ix_((ys >= y0) & (ys <= y1), (xs >= x0) & (xs <= x1))] = 255
+        if self._ext_arr is not None:
+            mx = np.asarray(self._ext_arr[:, self._ext_mask['对象']]).max(0)
+            base[self._place_ext_u8(mx)[..., 0] > 0.5] = 255
+        else:
+            for x0, y0, x1, y1 in self.cfg['替换区']:
+                base[np.ix_((ys >= y0) & (ys <= y1), (xs >= x0) & (xs <= x1))] = 255
         # 补丁画面（每一段都盖到的地方）往里收一个羽化宽度：加的笔画只在这里面算（外面补丁没有画面）
         foot = np.ones((H, W), np.uint8)
         for s_, M in zip(self.segs, self.Ms):
@@ -242,9 +277,12 @@ class 补丁:
         return out
 
     def alpha_at(self, n):
-        """第 n 帧的替换区透明度：没有「只改一段」「跟着人动」的修改就是 self.alpha（和以前一样）；
+        """第 n 帧的替换区透明度：外部软遮罩直接按帧取；没有「只改一段」「跟着人动」的修改就是 self.alpha（和以前一样）；
         跟着人动的先按这一帧的形状加减，「只改一段」的再在那几帧换成改过的，头尾渐变。"""
-        if not self.groups and not self.tracked: return self.alpha
+        if self._ext_arr is not None and not self.groups and not self.tracked and self.inside is None:
+            return self._ext_alpha_frame(n)
+        if not self.groups and not self.tracked:
+            return self._ext_alpha_frame(n) if self._ext_arr is not None and self.inside is None else self.alpha
         base_m = self._whole
         if self.tracked:
             base_m = self._whole.copy()
@@ -269,7 +307,8 @@ class 补丁:
         if not r: return None
         if '外圈' in r:
             r0, r1 = r['外圈']
-            inside = (self.alpha[..., 0] > 0).astype(np.uint8)
+            src_a = self.alpha_max if self._ext_arr is not None else self.alpha
+            inside = (src_a[..., 0] > (0.02 if self._ext_arr is not None else 0)).astype(np.uint8)
             d = cv2.distanceTransform(1 - inside, cv2.DIST_L2, 5)
             ring = (d >= r0) & (d <= r1)
             s0 = self.segs[0]; pw, ph = s0['w'] * self.t['缩放'], s0['h'] * self.t['缩放']
@@ -292,8 +331,8 @@ class 补丁:
     def warp(self, pf, k=0):
         return cv2.warpAffine(pf, self.Ms[k], self.size, flags=self.interp, borderMode=cv2.BORDER_REPLICATE)
 
-    def seg_frame(self, k, i):
-        """第 k 段第 i 帧（变换到工作区）。顺序读，往回跳就重开。"""
+    def _seg_single(self, k, i):
+        """第 k 段第 i 帧（整数下标，变换到工作区）。顺序读，往回跳就重开。"""
         r = self.readers[k]
         if r is None or i < r['i']:
             s = self.segs[k]
@@ -302,6 +341,27 @@ class 补丁:
             raw = next(r['g']); r['i'] += 1
             if r['i'] == i: r['cur'] = self.warp(raw, k)
         return r['cur']
+
+    def seg_frame(self, k, i):
+        """第 k 段第 i 帧（支持整数或外部 DTW 浮点帧号线性插值）。"""
+        if isinstance(i, float) and not i.is_integer():
+            i0 = int(np.floor(i)); i1 = min(i0 + 1, self.segs[k]['n'] - 1); t = np.float32(i - i0)
+            if i0 == i1 or t <= 1e-6: return self._seg_single(k, i0)
+            f0 = self._seg_single(k, i0).copy()
+            f1 = self._seg_single(k, i1)
+            return f0 * (1 - t) + f1 * t
+        return self._seg_single(k, int(i))
+
+    def _map_frame(self, s, n):
+        """原片第 n 帧映射到当前段内的帧下标（有外部帧映射表时优先按表取值）。"""
+        rel = n - s['st']
+        fm = s.get('fmap')
+        if fm:
+            v = fm[min(max(rel, 0), len(fm) - 1)]
+            if isinstance(v, float) and not v.is_integer():
+                return float(min(max(v, 0.0), float(s['n'] - 1)))
+            return min(max(int(round(v)), 0), s['n'] - 1)
+        return min(max(rel, 0), s['n'] - 1)
 
     def pick_fades(self):
         """多段：在重叠区里找两段差最小的地方做交叉淡化（设置「交叉淡化」）。"""
@@ -317,15 +377,23 @@ class 补丁:
                     self.fade.append((c - W // 2, W)); self.slow_jobs.append((k, c, T, W)); info.append(inf); continue
             if '起点' in cf:
                 self.fade.append((cf['起点'][k], L)); continue
-            a0, a1 = cf['自动找'][k] if isinstance(cf['自动找'][0], (list, tuple)) else cf['自动找']
-            x0, y0, x1, y1 = cf['比较区']
             A, B = self.segs[k], self.segs[k + 1]
+            ov_lo, ov_hi = max(A['st'], B['st']), min(A['st'] + A['n'], B['st'] + B['n'])
+            if ov_hi <= ov_lo or L <= 0:
+                self.fade.append((B['st'], 0)); info.append(dict(cross=B['st'], butt_cut=True)); continue
+            a0, a1 = cf['自动找'][k] if isinstance(cf['自动找'][0], (list, tuple)) else cf['自动找']
+            a0 = max(ov_lo, min(a0, ov_hi - 1))
+            a1 = max(a0, min(a1, ov_hi - 1))
+            Lk = min(max(1, L), a1 - a0 + 1)
+            x0, y0, x1, y1 = cf['比较区']
             ga = frames(A['path'], A['w'], A['h'], start=a0 - A['st'], count=a1 - a0 + 1, matrix=self.mat)
             gb = frames(B['path'], B['w'], B['h'], start=a0 - B['st'], count=a1 - a0 + 1, matrix=self.mat)
             sc = [np.abs(luma(pa) - luma(pb))[y0:y1, x0:x1].mean() * 255 for pa, pb in zip(ga, gb)]
-            sc = np.convolve(sc, np.ones(L) / L, 'valid')
+            if not sc:
+                self.fade.append((B['st'], 0)); info.append(dict(cross=B['st'], butt_cut=True)); continue
+            sc = np.convolve(sc, np.ones(Lk) / Lk, 'valid')
             c = a0 + int(np.argmin(sc))
-            self.fade.append((c, L)); info.append(dict(cross=c, scores=[round(float(v), 2) for v in sc]))
+            self.fade.append((c, Lk)); info.append(dict(cross=c, scores=[round(float(v), 2) for v in sc]))
         return info
 
     def _slow_center(self, k, cf, sj):
@@ -385,7 +453,7 @@ class 补丁:
         """原片第 n 帧用哪几段、各占多少：[(段号, 权重, 段内帧号)]。没覆盖的帧用最近一段的首/末帧。"""
         if len(self.segs) == 1:
             s = self.segs[0]
-            return [(0, 1.0, min(max(n - s['st'], 0), s['n'] - 1))]
+            return [(0, 1.0, self._map_frame(s, n))]
         curve = self.cfg['交叉淡化'].get('曲线', '线性')
         k = 0
         for j, (c, L) in enumerate(self.fade):
@@ -394,23 +462,39 @@ class 补丁:
                 t = (n - c + 0.5) / L
                 if curve == '余弦': t = 0.5 - 0.5 * np.cos(np.pi * t)
                 a, b = self.segs[j], self.segs[j + 1]
-                return [(j, 1 - t, min(max(n - a['st'], 0), a['n'] - 1)), (j + 1, t, min(max(n - b['st'], 0), b['n'] - 1))]
+                return [(j, 1 - t, self._map_frame(a, n)), (j + 1, t, self._map_frame(b, n))]
             k = j + 1
         s = self.segs[k]
-        return [(k, 1.0, min(max(n - s['st'], 0), s['n'] - 1))]
+        return [(k, 1.0, self._map_frame(s, n))]
 
     # ----- 调色 -----
     def fit_gain(self, oc, n):
-        """「增益+偏移」第一遍：这一帧每通道 补丁*g+b 拟合原片（参照区，去掉亮度差最大的那部分）。"""
+        """「增益+偏移」第一遍：这一帧每通道 补丁*g+b 拟合原片（参照区，去掉亮度差最大的那部分）。
+        支持可选的「最小跨度」（亮度跨度不足时退回 g=1 纯偏移）与「斜率范围」[lo, hi]（精确约束最小二乘，防止高亮窄跨度背景向暗部外推偏色）。"""
         out = {}
+        min_span = self.color.get('最小跨度')
+        g_bounds = self.color.get('斜率范围')
         for k, _, i in self.weights(n):
             o = oc[self.ref]; w = self.seg_frame(k, i)[self.ref]
             e = np.abs(luma(o[:, None, :])[:, 0] - luma(w[:, None, :])[:, 0])
             keep = e <= np.quantile(e, 1 - self.color.get('去掉最差', 0.2))
+            span_low = False
+            if min_span is not None and keep.sum() >= 10:
+                lw = luma(w[keep][:, None, :])[:, 0]
+                span_low = float(np.percentile(lw, 90) - np.percentile(lw, 10)) < float(min_span)
             gb = []
             for c in range(3):
-                A = np.stack([w[keep, c], np.ones(keep.sum(), np.float32)], 1)
-                g, b = np.linalg.lstsq(A, o[keep, c], rcond=None)[0]
+                wc, oc_ = w[keep, c], o[keep, c]
+                if span_low:
+                    gb.append((np.float32(1.0), np.float32(oc_.mean() - wc.mean())))
+                    continue
+                A = np.stack([wc, np.ones(keep.sum(), np.float32)], 1)
+                g, b = np.linalg.lstsq(A, oc_, rcond=None)[0]
+                if g_bounds is not None:
+                    lo, hi = float(g_bounds[0]), float(g_bounds[1])
+                    if g < lo or g > hi:
+                        g = np.float32(np.clip(g, lo, hi))
+                        b = np.float32(oc_.mean() - g * wc.mean())
                 gb.append((g, b))
             out[k] = gb
         return out
@@ -619,7 +703,8 @@ class 任务:
             f = P.pick_fades()
             if f:
                 info[P.name] = f
-                self.say(P.name + (' 慢衔接 ' if P.slow_jobs else ' 交叉淡化 ') + ', '.join(f'{c}–{c + L - 1}' for c, L in P.fade))
+                self.say(P.name + (' 慢衔接 ' if P.slow_jobs else ' 交叉淡化 ')
+                         + ', '.join(f'{c}（紧接）' if L == 0 else f'{c}–{c + L - 1}' for c, L in P.fade))
         if any(P.color.get('方式') == '增益+偏移' for P in self.patches):   # 居中平滑要先看完全片
             fits = {P.name: [] for P in self.patches}
             for n, (_, oc) in enumerate(self.orig_frames()):
@@ -637,17 +722,25 @@ class 任务:
         for op in self.ops: op.预扫()
         return info
 
-    def compose_one(self, n, raw=False):
-        """单帧合成（界面画完替换区马上看这一帧）：原片、补丁都按帧号直接跳着取，不从头解。和整段出片的差别：
-        「只偏移」的因果平滑只用这一帧（差零点几色阶）；不做工序（整段预览里有）。raw = 不调色、不调清晰度。返回工作区画面。"""
+    def compose_one(self, n, raw=False, with_ops=False):
+        """单帧合成（界面画完替换区马上看这一帧）：原片、补丁都按帧号直接跳着取，不从头解。
+        with_ops=True 时一并执行已信任的工序（raw=True 处理前除外）。返回工作区画面。"""
         from .frames import grab
         oc = grab(self.orig, n, self.full[0], self.full[1], self.fps, crop=self.ws)
         for P in self.patches:
             P.hist = [[] for _ in P.segs]
             for k, wt, i in P.weights(n):
-                sg = P.segs[k]
-                P.readers[k] = dict(g=iter([grab(sg['path'], i, sg['w'], sg['h'], frame_rate(sg['path']), matrix=P.mat)]), i=i - 1, cur=None)
-        ops, self.ops = self.ops, []
+                sg = P.segs[k]; fps_s = frame_rate(sg['path'])
+                if isinstance(i, float) and not i.is_integer():
+                    i0 = int(np.floor(i)); i1 = min(i0 + 1, sg['n'] - 1)
+                    g0 = grab(sg['path'], i0, sg['w'], sg['h'], fps_s, matrix=P.mat)
+                    g1 = g0 if i1 == i0 else grab(sg['path'], i1, sg['w'], sg['h'], fps_s, matrix=P.mat)
+                    P.readers[k] = dict(g=iter([g0, g1]), i=i0 - 1, cur=None)
+                else:
+                    ii = int(i)
+                    P.readers[k] = dict(g=iter([grab(sg['path'], ii, sg['w'], sg['h'], fps_s, matrix=P.mat)]), i=ii - 1, cur=None)
+        ops = self.ops
+        if raw or not with_ops: self.ops = []
         try: return self.compose(oc, n, raw)[0]
         finally: self.ops = ops
 

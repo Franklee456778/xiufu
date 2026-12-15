@@ -7,6 +7,9 @@ import Observation
 
 enum Tool: String, CaseIterable { case select = "选择", box = "导出框", block = "颜色块", track = "设跟踪点", brush = "笔刷", region = "改替换区" }
 
+/// 右栏工作模式：打补丁（含绿脸、审片）/ 转深度（深度视频与深度模糊）/ 抠像（绿幕、蓝幕、吸管自选色 + ProRes 4444）
+enum InspectorMode: String, CaseIterable { case patch = "打补丁", depth = "转深度", keying = "抠像" }
+
 /// 画面显示哪一层：原片（播放）/ 预览（整段合成好的，能播）/ 成片样张 / 差分（样张和原片差在哪，热力图）
 enum Layer: String, CaseIterable { case orig = "原片", preview = "预览", sample = "成片样张", diff = "差分" }
 
@@ -65,17 +68,45 @@ final class AppStore {
     var pendingOpen: [URL] = []  // 引擎还没连上时就收到的「打开」（拖到程序坞图标上）
 
     var tool: Tool = .select
+    var inspectorMode: InspectorMode = .patch
     var newOrient = "竖"
     var newColor = "红"
     var selBox: Int?
     var selBlock: Int?
-    var platform = "Flow"
+    var exportMode = "自动"              // "自动"（默认 ≤8s 重叠 2s）| "整条" | "手动"（按切分时间点）
+    var exportOverlap = true             // 手动分段时是否留 2 秒重叠供光流平滑剪辑
+    var exportCuts: String = ""          // 手动填写的切分时间点（秒，如 "6" 或 "6, 14"）
     var plan: Plan?
     var upscalePlan: UpscalePlan?        // 提升画质：分段、σ、深度环境（引擎 /upscale/plan）
     var upscaleError: String?
     var justUpscaled: [String: Any]?     // 刚出完的提升画质：文件、验收图、报告
     var planError: String?
     var bitrate = "80M"
+    var connectPlan: [String: Any] = [:]
+    var connectedAgents: [String] = []   // 已配置直连的智能体简称（左下角常驻提示）
+    var activeAgents: [String] = []      // 本次引擎会话里实际发过 MCP 请求的智能体
+    var currentAgentUsage: (name: String, action: String)? = nil   // 当前正在使用工具的智能体与动作
+    var showShortcuts = false            // 快捷键速查弹窗
+    var facePeople: [FacePersonSummary] = []
+    var facePaths: [FaceTrackPath] = []
+    var upscaleBlurMasks: [Int: MaskImage] = [:]
+    var lightMode: Bool = UserDefaults.standard.bool(forKey: "外观.亮色模式") {
+        didSet {
+            UserDefaults.standard.set(lightMode, forKey: "外观.亮色模式")
+            applyAppearance()
+        }
+    }
+    func applyAppearance() {
+        NSApplication.shared.appearance = NSAppearance(named: lightMode ? .aqua : .darkAqua)
+    }
+    var keyingStatus: [String: Any] = [:]
+    var pickingKeyColor = false          // 抠像模式：正在用吸管点选画面背景色
+    var pickedKeyRGB: [Double]? = nil    // 吸管吸取的 BT.709 RGB（0–1）
+    var pickedKeyHex: String? = nil      // 吸管颜色的 #RRGGBB 显示
+    var keyPreviewImage: NSImage? = nil  // 抠像单帧实时棋盘格预览图
+    var keyPreviewBusy = false
+    var latestQC: [String: Any]? = nil
+    var latestQCSuspects: [QCSuspect] = []
     var frame = 0
     var playing = false
     var blockOpacity = 0.7
@@ -88,6 +119,7 @@ final class AppStore {
     var lastStroke: (rev: Int, block: Int, stroke: Drag)?   // 刚画的一笔：引擎的新形状取回来之前先照这一笔画
     var drag: Drag?
     var justExported: [String]?          // 刚导出完的文件名：导出区显示「打开导出文件夹」
+    var justExportedPaths: [String]?     // 刚导出完的绝对路径：打开访达时高亮选中
     // 补丁与合成（M2）
     var selPatch = 0                     // 选中的补丁（下标）
     var showRegion = true                // 画面上画替换区
@@ -144,7 +176,7 @@ final class AppStore {
     func jobName(_ t: String) -> String {
         ["export": "导出", "proxy": "生成代理", "track": "跟踪", "solve": "一键求解", "samples": "渲样张", "full": "出成片", "auto": "自动求解",
          "measure": "测量", "align": "核对对齐", "asset": "做素材", "qc": "审片", "pack": "打包交接", "hand": "手画遮罩跟踪", "preview": "出预览",
-         "region_track": "替换区跟踪"][t] ?? t
+         "region_track": "替换区跟踪", "upscale": "转深度素材", "upscale_blur_track": "模糊选区跟踪", "face": "找脸涂绿", "face_render": "绿脸出片"][t] ?? t
     }
     func running(_ type: String) -> JobInfo? {
         jobs.values.first { $0.type == type && $0.dir == dir && ($0.state == "running" || $0.state == "queued") }
@@ -162,14 +194,38 @@ final class AppStore {
     /// 样张层的身份：层 + 帧 + 哪一批（画面只画对得上的）
     var layerKey: String { "\(layer.rawValue)|\(frame)|\(samples?.目录 ?? "")" }
 
-    // MARK: 引擎
+    func stopEngine() async {
+        engineStatus = "正在关闭后台引擎…"
+        await engine.stopAll()
+        engineReady = false
+        engineStatus = "后台已关闭"
+        status = "后台引擎已全部关闭（工程锁已全部释放；点左下角「开后台」可重新启动）"
+    }
+
+    func restartEngine() async {
+        engineStatus = "正在重启后台引擎…"
+        do {
+            engineStatus = try await engine.connect(force: true)
+            engineReady = true
+            engine.listen { [weak self] ev in DispatchQueue.main.async { self?.handle(ev) } }
+            await refreshConnectStatus()
+            await refreshKeyingStatus()
+            if dir != nil { await reload() }
+            status = "后台引擎已重启为最新代码（\(engine.version)）"
+        } catch {
+            engineStatus = "重启引擎失败：\(error.localizedDescription)"
+            alert = engineStatus
+        }
+    }
 
     func connect() async {
         do {
             engineStatus = try await engine.connect()
             engineReady = true
-            engine.installEntry()             // 固定入口（Claude Code / Codex 的 MCP 设置指向它）
+            engine.installEntry()             // 固定入口（智能体客户端的 MCP 设置指向它）
             await checkFFmpeg()
+            await refreshConnectStatus()
+            await refreshKeyingStatus()
             engine.listen { [weak self] ev in DispatchQueue.main.async { self?.handle(ev) } }
             if !pendingOpen.isEmpty {
                 for u in pendingOpen { await dropped(u) }
@@ -182,6 +238,11 @@ final class AppStore {
     }
 
     private func handle(_ ev: [String: Any]) {
+        if let src = ev["source"] as? String, !src.isEmpty, src != "Peter" {
+            if !activeAgents.contains(src) { activeAgents.append(src) }
+            let act = (ev["action"] as? String) ?? (ev["cmd"] as? String) ?? (ev["job_type"] as? String).map { jobName($0) } ?? "调用中"
+            currentAgentUsage = (src, act)
+        }
         switch ev["type"] as? String {
         case "project":
             if ev["dir"] as? String == dir, let rev = ev["rev"] as? Int, rev > (data?.版本 ?? -1) {
@@ -213,7 +274,23 @@ final class AppStore {
             if st == "done" && j.type == "proxy" && !playingOriginal { Task { await loadProxy() } }
             if st == "done" && j.type == "pack" { status = "打包完成：整个工程文件夹拷给同事即可"; Task { await refreshStatus() } }
             if st == "done" && j.type == "asset" { status = "素材做好了（\(ev["source"] as? String ?? "")发起的）"; Task { await reload() } }
-            if st == "done" && j.type == "qc" { status = "审片完成" }
+            if st == "done" && j.type == "qc" { status = "审片完成"; Task { await reload(); loadLatestQC() } }
+            if st == "done" && (j.type == "face" || j.type == "face_render") {
+                let r = ev["result"] as? [String: Any]
+                let f = (r?["文件"] as? String).map { ($0 as NSString).lastPathComponent }
+                let count = ((r?["应用"] as? [String: Any])?["人数"] as? Int) ?? (r?["人"] as? [[String: Any]])?.count
+                status = j.type == "face_render"
+                    ? "绿脸整幅出片完成：\(f ?? "")"
+                    : "自动找脸完成" + (count.map { "：识别到 \($0) 张脸" } ?? "")
+                Task {
+                    await reload()
+                    await refreshFace()
+                    if let bid = ((r?["应用"] as? [String: Any])?["颜色块"] as? Int) {
+                        selBlock = bid
+                    }
+                    maskTick += 1
+                }
+            }
             if st == "done" && j.type == "solve", let r = ev["result"] as? [String: Any], let a = r["应用"] as? [String: Any] {
                 let how = a["对齐方式"] as? String ?? ""
                 let seam = (a["接缝可见度"] as? Double).map { String(format: "，接缝可见度 %.2f", $0) } ?? ""
@@ -248,6 +325,13 @@ final class AppStore {
                 justRendered = out
                 status = "成片已出：\((out as NSString).lastPathComponent)"
             }
+            if st == "done" && j.type == "upscale_blur_track", let r = ev["result"] as? [String: Any] {
+                let how = r["方法"] as? String ?? "光流跟踪"
+                let dt = (r["用时"] as? Double).map { String(format: "，用时 %.1f 秒", $0) } ?? ""
+                status = "模糊选区跟踪完成（\(how)\(dt)），可拖动时间轴查看逐帧跟随效果"
+                upscaleBlurMasks.removeAll()
+                Task { await reload(); await refreshUpscalePlan(); prefetchUpscaleBlurMasks() }
+            }
             if st == "done" && j.type == "upscale", let r = ev["result"] as? [String: Any] {
                 justUpscaled = r
                 let files = (r["文件"] as? [String] ?? []).map { ($0 as NSString).lastPathComponent }
@@ -257,11 +341,21 @@ final class AppStore {
                 Task { await reload() }
             }
             if st == "done" && j.type == "export", let r = ev["result"] as? [String: Any] {
-                let files = (r["文件"] as? [String] ?? []).map { ($0 as NSString).lastPathComponent }
+                let rawFiles = r["文件"] as? [String] ?? []
+                let files = rawFiles.map { ($0 as NSString).lastPathComponent }
                 let warn = (r["警告"] as? [String] ?? []).joined(separator: "；")
                 status = "导出完成：\(files.joined(separator: "、"))" + (warn.isEmpty ? "" : "（\(warn)）")
                 justExported = files
+                justExportedPaths = rawFiles
             }
+        case "mcp_active":
+            if let src = ev["source"] as? String, !src.isEmpty, src != "Peter" {
+                if !activeAgents.contains(src) { activeAgents.append(src) }
+                let act = ev["action"] as? String ?? "在线"
+                currentAgentUsage = (src, act)
+            }
+        case "connect_changed":
+            Task { await refreshConnectStatus() }
         case "preview":           // 别人（Claude 经 MCP）出了新预览
             if ev["dir"] as? String == dir { Task { await loadPreview() } }
         case "progress":
@@ -279,30 +373,58 @@ final class AppStore {
 
     // MARK: 工程
 
-    func open(_ d: String) async {
+    func open(_ d: String, retriedLock: Bool = false) async {
+        if !engineReady {
+            do {
+                engineStatus = try await engine.connect(force: false)
+                engineReady = true
+                engine.listen { [weak self] ev in DispatchQueue.main.async { self?.handle(ev) } }
+            } catch {
+                alert = "启动后台引擎失败：\(error.localizedDescription)"
+                return
+            }
+        }
         do {
             let r = engine.json(try await engine.get("/project/get", ["dir": d]))
             let v = try JSONSerialization.data(withJSONObject: r["value"] ?? [:])
             let pd = try JSONDecoder().decode(ProjectData.self, from: v)
             player.unload()
             dir = d; data = pd; selBox = pd.导出框.first?.编号; selBlock = nil; frame = 0; proxy = nil; mediaNote = ""; playingOriginal = false
-            justExported = nil; justRendered = nil; samples = nil; layer = .orig; selPatch = 0; untrustedOps = []
-            preview = nil; playingPreview = false; outlines = [:]; lastRegionStroke = nil; regionRange = nil
+            justExported = nil; justExportedPaths = nil; justUpscaled = nil; justRendered = nil; samples = nil; layer = .orig; selPatch = 0; untrustedOps = []
+            preview = nil; playingPreview = false; outlines = [:]; masks = [:]; lastStroke = nil; lastRegionStroke = nil; regionRange = nil
+            pickingKeyColor = false; keyPreviewImage = nil
             bitrate = pd.导出设置?["码率"] ?? "80M"
             recent.removeAll { $0 == d }; recent.insert(d, at: 0); recent = Array(recent.prefix(20))
             UserDefaults.standard.set(recent, forKey: "recent")
             needsFit = true
             status = "已打开 \(pd.镜号)：\((pd.原片.文件 as NSString).lastPathComponent)"
-            await loadMedia()
-            await refreshPlan()
-            await refreshUpscalePlan()
-            await refreshStatus()
-            if samples != nil { await loadSamples() }          // 合成设置改了：样张标成旧的
-            await loadSamples()
-            await loadPreview()
+            loadLatestQC()
+            if pd.出片?.方式 == "透明" { inspectorMode = .keying }
+            // 各面板的数据互不依赖：一起去取，不再一个等一个（画面、导出计划、转深度、状态、人脸、样张、预览）
+            async let m: () = loadMedia()
+            async let p1: () = refreshPlan()
+            async let p2: () = refreshUpscalePlan()
+            async let p3: () = refreshStatus()
+            async let p4: () = refreshFace()
+            async let p5: () = loadSamples()
+            async let p6: () = loadPreview()
+            _ = await (p1, p2, p3, p4, p5, p6)
+            guard dir == d else { return }
             prefetchMasks()
+            await m
+            guard dir == d else { return }
             warmInstant()
         } catch {
+            if !retriedLock && error.localizedDescription.contains("工程正被另一个引擎进程") {
+                status = "检测到残留后台进程占用工程，正在自动清理并重连…"
+                if let msg = try? await engine.connect(force: true) {
+                    engineStatus = msg
+                    engineReady = true
+                    engine.listen { [weak self] ev in DispatchQueue.main.async { self?.handle(ev) } }
+                    await open(d, retriedLock: true)
+                    return
+                }
+            }
             alert = "打开工程失败：\(error.localizedDescription)"
         }
     }
@@ -321,7 +443,10 @@ final class AppStore {
             if !patches.indices.contains(selPatch) { selPatch = max(0, patches.count - 1) }
             if audioChanged { await loadMedia() }
             await refreshPlan()
+            await refreshUpscalePlan()
             await refreshStatus()
+            await refreshFace()
+            loadLatestQC()
             if preview != nil { await loadPreview() }        // 合成设置改了：预览、审核标成旧的
             prefetchMasks()
             if showMask { prefetchOutlines() }
@@ -361,7 +486,8 @@ final class AppStore {
         let o = pd.原片
         let (num, den) = Geometry.fps(o.帧率)
         let key = "\(o.文件)|\(o.宽)x\(o.高)|\(o.帧数)"
-        var chk = checks[key]
+        let diskKey = MediaCheckCache.fileKey(o.文件, extra: "\(o.宽)x\(o.高)|\(o.帧数)|\(o.帧率)")
+        var chk = checks[key] ?? diskKey.flatMap { MediaCheckCache.get($0) }
         if chk == nil {
             mediaChecking = true; player.unload()
             chk = await Media.check(url: URL(fileURLWithPath: o.文件), N: o.帧数, num: num, den: den) { [engine] frames in
@@ -376,8 +502,9 @@ final class AppStore {
                 return (w, h, f, out)
             }
             mediaChecking = false
-            checks[key] = chk
+            if let dk = diskKey, let c = chk { MediaCheckCache.set(dk, c) }
         }
+        checks[key] = chk
         guard dir == d else { return }
         mediaNote = chk!.reason
         if let off = chk!.offset {
@@ -450,10 +577,27 @@ final class AppStore {
 
     // MARK: 导出
 
+    func exportQueryParams() -> (platform: String, maxSec: Double?, cuts: String?) {
+        switch exportMode {
+        case "整条":
+            return ("H3", 0, nil)
+        case "手动":
+            let ct = exportCuts.trimmingCharacters(in: .whitespaces)
+            if ct.isEmpty { return ("H3", 0, nil) }
+            return (exportOverlap ? "Flow" : "H3", nil, ct)
+        default:
+            return ("Flow", nil, nil)
+        }
+    }
+
     func refreshPlan() async {
         guard let d = dir, let b = selBox, data?.box(b) != nil else { plan = nil; planError = nil; return }
         do {
-            plan = try JSONDecoder().decode(Plan.self, from: try await engine.get("/export/plan", ["dir": d, "box": "\(b)", "platform": platform]))
+            let ep = exportQueryParams()
+            var q: [String: String] = ["dir": d, "box": "\(b)", "platform": ep.platform]
+            if let ct = ep.cuts { q["cuts"] = ct }
+            else if let ms = ep.maxSec { q["max_sec"] = String(ms) }
+            plan = try JSONDecoder().decode(Plan.self, from: try await engine.get("/export/plan", q))
             planError = nil
         } catch {
             plan = nil; planError = error.localizedDescription
@@ -502,15 +646,236 @@ final class AppStore {
 
     func export() async {
         guard let d = dir, let b = selBox else { return }
+        let ep = exportQueryParams()
+        if exportMode == "手动" && ep.cuts == nil {
+            status = "请先填写切分时间点（如 6 或 6, 14），或切换到「自动 ≤8s / 整条」"
+            return
+        }
         do {
-            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "export", "source": "Peter",
-                                                              "args": ["box": b, "platform": platform, "bitrate": bitrate]]))
+            var args: [String: Any] = ["box": b, "platform": ep.platform, "bitrate": bitrate]
+            if let ct = ep.cuts { args["cuts"] = ct }
+            else if let ms = ep.maxSec { args["max_sec"] = ms }
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "export", "source": "Peter", "args": args]))
             if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "export", state: "queued", dir: d) }
-            status = "导出已开始（\(platform)）"
-            justExported = nil
+            status = "导出已开始"
+            justExported = nil; justExportedPaths = nil
         } catch {
             alert = "导出：\(error.localizedDescription)"
         }
+    }
+
+    /// 左栏一键清空历史工程列表（若当前正打开工程则只保留当前这一个；若列表只剩当前工程再点则连当前一起关闭清空，不删磁盘文件）
+    func clearRecentList() {
+        if let cur = dir, recent.count > 1 {
+            recent = [cur]
+            status = "已清除历史工程列表（保留当前打开镜头）"
+        } else {
+            player.unload()
+            recent = []
+            dir = nil; data = nil; plan = nil; upscalePlan = nil
+            status = "工程列表已清空"
+        }
+        UserDefaults.standard.set(recent, forKey: "recent")
+    }
+
+    // MARK: MCP 连接状态、人脸涂绿、抠像、审片
+
+    func refreshConnectStatus() async {
+        engine.installEntry()
+        var r: [String: Any]? = try? engine.json(await engine.get("/connect/plan", ["entry": entryPath]))
+        if r == nil {
+            let (_, out) = await runProcess(entryPath, ["connect", "--show"])
+            if let d = out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { r = j }
+        }
+        guard let r else { return }
+        connectPlan = r
+        let sum = r["摘要"] as? [String: Any]
+        connectedAgents = sum?["已连简称"] as? [String] ?? []
+        if let online = r["在线智能体"] as? [String: Any] {
+            var newestTs = -1.0
+            for (k, val) in online where k != "Peter" {
+                if !activeAgents.contains(k) { activeAgents.append(k) }
+                if let info = val as? [String: Any] {
+                    let ts = info["时间戳"] as? Double ?? 0
+                    let act = info["动作"] as? String ?? "在线"
+                    if ts > newestTs {
+                        newestTs = ts
+                        currentAgentUsage = (k, act)
+                    }
+                }
+            }
+        }
+    }
+
+    func refreshFace() async {
+        guard let d = dir else { facePeople = []; facePaths = []; return }
+        guard let r = try? engine.json(await engine.get("/face/paths", ["dir": d])),
+              let arr = r["人"] as? [[String: Any]] else { facePeople = []; facePaths = []; return }
+        facePeople = arr.compactMap { p in
+            guard let id = p["编号"] as? Int else { return nil }
+            let paint = p["涂"] as? Bool ?? true
+            let rng = (p["帧"] as? [Int]) ?? (p["帧范围"] as? [Int]) ?? [0, max(0, N - 1)]
+            return FacePersonSummary(编号: id, 涂: paint, 帧范围: rng, 大小: p["大小"] as? String)
+        }
+        let pathArr = (r["路径"] as? [[String: Any]]) ?? []
+        facePaths = pathArr.compactMap { p in
+            guard let id = p["编号"] as? Int, let start = p["起"] as? Int,
+                  let rawElls = p["椭圆"] as? [[Any]] else { return nil }
+            let ells: [[Double]] = rawElls.map { row in
+                row.compactMap { ($0 as? Double) ?? ($0 as? Int).map(Double.init) }
+            }
+            return FaceTrackPath(编号: id, 涂: p["涂"] as? Bool ?? true, 起: start, 椭圆: ells)
+        }
+        maskTick += 1
+    }
+
+    func runFaceDetect(inBox: Bool, renderFull: Bool = false) async {
+        guard let d = dir else { return }
+        var args: [String: Any] = ["render": renderFull]
+        let useBox = inBox ? selBox : nil
+        if let b = useBox { args["box"] = b }
+        do {
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "face", "source": "Peter", "args": args]))
+            if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "face", state: "queued", dir: d) }
+            status = useBox != nil ? "正在导出框内逐帧找脸（高精度多尺度）…" : "正在全画面逐帧找脸（高精度多尺度）…"
+        } catch { alert = "人脸涂绿：\(error.localizedDescription)" }
+    }
+
+    func setFacePerson(_ id: Int? = nil, paint: Bool? = nil, size: String? = nil) async {
+        var a: [String: Any] = [:]
+        if let id { a["person"] = id }
+        if let paint { a["paint"] = paint }
+        if let size { a["size"] = size }
+        await cmd("face_set", a)
+        await refreshFace()
+    }
+
+    func setAllFacePaint(_ paint: Bool) async {
+        for p in facePeople where p.涂 != paint {
+            await cmd("face_set", ["person": p.编号, "paint": paint])
+        }
+        await refreshFace()
+    }
+
+    func runFaceRender() async {
+        guard let d = dir else { return }
+        do {
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "face_render", "source": "Peter", "args": [:]]))
+            if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "face_render", state: "queued", dir: d) }
+            status = "正在出整幅绿脸视频（H.265 10 位）…"
+        } catch { alert = "绿脸出片：\(error.localizedDescription)" }
+    }
+
+    func refreshKeyingStatus() async {
+        guard let r = try? engine.json(await engine.get("/keying/status")) else { return }
+        keyingStatus = r
+    }
+
+    func pickKeyColor(at p: CGPoint) async {
+        pickingKeyColor = false
+        guard let d = dir else { return }
+        do {
+            let r = engine.json(try await engine.get("/keying/pick", ["dir": d, "n": "\(frame)", "x": "\(p.x)", "y": "\(p.y)"]))
+            if let rgb = r["幕色"] as? [Double], rgb.count == 3 {
+                pickedKeyRGB = rgb
+                pickedKeyHex = r["hex"] as? String
+                status = "已吸取幕色 \(pickedKeyHex ?? "")"
+                await refreshKeyPreview(screenMode: "吸管自选", rgb: rgb, low: 0.05, high: 0.96, despill: 0.97)
+            }
+        } catch {
+            alert = "吸管取色：\(error.localizedDescription)"
+        }
+    }
+
+    func refreshKeyPreview(screenMode: String, rgb: [Double]?, low: Double, high: Double, despill: Double) async {
+        guard let d = dir else { return }
+        keyPreviewBusy = true; defer { keyPreviewBusy = false }
+        let scr: String
+        if screenMode == "吸管自选", let c = rgb ?? pickedKeyRGB, c.count == 3 {
+            scr = "\(c[0]),\(c[1]),\(c[2])"
+        } else if screenMode == "自动蓝幕" {
+            scr = "自动蓝幕"
+        } else {
+            scr = "自动绿幕"
+        }
+        guard let (png, h) = try? await engine.getWithHeaders("/keying/preview",
+                                                              ["dir": d, "n": "\(frame)", "screen": scr,
+                                                               "low": "\(low)", "high": "\(high)", "despill": "\(despill)"]),
+              let im = NSImage(data: png) else { return }
+        keyPreviewImage = im
+        if screenMode != "吸管自选", let xs = h["x-screen"]?.split(separator: ",").compactMap({ Double($0) }), xs.count == 3 {
+            pickedKeyRGB = xs
+        }
+    }
+
+    func runKeyBuild(name: String, engineKind: String, screenMode: String, rgb: [Double]?, low: Double, high: Double,
+                     protectPerson: Bool, shrink: Int, solidMask: String?) async {
+        guard let d = dir else { return }
+        let bgParam: Any = (screenMode == "吸管自选") ? (rgb ?? pickedKeyRGB ?? [0.0, 0.75, 0.12]) : screenMode
+        var params: [String: Any] = ["种类": "抠像", "引擎": engineKind, "幕色": bgParam,
+                                     "低阈": low, "高阈": high, "人物保护": protectPerson, "实心内缩": shrink]
+        if let s = solidMask, !s.isEmpty { params["实心遮罩"] = [s] }
+        do {
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "asset", "source": "Peter",
+                                                               "args": ["name": name, "params": params]]))
+            if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "asset", state: "queued", dir: d) }
+            status = "正在运行\(engineKind == "Fusion" ? " Fusion Delta Keyer " : "内置多色发丝")抠像（\(name)）…"
+        } catch { alert = "抠像：\(error.localizedDescription)" }
+    }
+
+    func renderTransparentKey(keyAsset: String, despill: Double, remap: [Double]?) async {
+        guard dir != nil else { return }
+        // 透明出片要求停用补丁与工序：自动处理（一步步可撤销）
+        for (i, p) in patches.enumerated() where !p.停用 {
+            await cmd("param_set", ["path": "补丁.\(i).停用", "value": true])
+        }
+        for o in data?.工序 ?? [] where !o.停用 {
+            await cmd("op_set", ["op": o.编号, "enabled": false])
+        }
+        var outSpec: [String: Any] = ["方式": "透明", "抠像": keyAsset, "边缘仿色": despill, "ProRes": "4444"]
+        if let rm = remap { outSpec["透明度重映射"] = rm }
+        guard await cmd("param_set", ["path": "出片", "value": outSpec]) != nil else { return }
+        await renderFull()
+    }
+
+    func runQC(video: String? = nil) async {
+        guard let d = dir else { return }
+        var args: [String: Any] = [:]
+        if let v = video, !v.isEmpty { args["video"] = v }
+        do {
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "qc", "source": "Peter", "args": args]))
+            if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "qc", state: "queued", dir: d) }
+            status = "正在审片（量跳变、漂移、接缝、越界改动）…"
+        } catch { alert = "审片：\(error.localizedDescription)" }
+    }
+
+    func loadLatestQC() {
+        latestQC = nil; latestQCSuspects = []
+        guard let d = dir, let vs = data?.成片, !vs.isEmpty else { return }
+        for v in vs.reversed() {
+            let f = d + "/" + (v.文件 as NSString).deletingPathExtension + "_审片.json"
+            guard let raw = FileManager.default.contents(atPath: f),
+                  let j = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { continue }
+            latestQC = j
+            let arr = j["可疑"] as? [[String: Any]] ?? []
+            latestQCSuspects = arr.enumerated().compactMap { idx, it in
+                let kind = it["种类"] as? String ?? "可疑"
+                let reg = it["区域"] as? String ?? ""
+                let peak = it["峰值帧"] as? Int ?? (it["帧"] as? Int ?? ((it["范围"] as? [Int])?.first ?? 0))
+                let rng = it["范围"] as? [Int] ?? [peak, peak]
+                let note = it["说明"] as? String ?? "\(kind)（\(reg)）"
+                return QCSuspect(id: "\(idx)_\(peak)_\(kind)", 种类: kind, 区域: reg, 峰值帧: peak, 范围: rng, 说明: note)
+            }
+            break
+        }
+    }
+
+    func installDepthInTerminal() {
+        engine.installEntry()
+        let quoted = "'" + entryPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let src = "tell application \"Terminal\"\nactivate\ndo script \"\(quoted) depth setup\"\nend tell"
+        NSAppleScript(source: src)?.executeAndReturnError(nil)
+        status = "已在终端启动深度环境安装，装好后回来点「重新检查」即可"
     }
 
     /// 原片第 n 帧的一块（全分辨率，PNG）
@@ -864,7 +1229,29 @@ final class AppStore {
         guard let d = dir else { return }
         let u = URL(fileURLWithPath: d + "/" + rel, isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(u)
+        // 自动定位并高亮选中该目录下最新生成的文件，让用户一眼看到是哪几个文件
+        var targets: [URL] = []
+        if rel == "提升画质" {
+            if let fs = justUpscaled?["文件"] as? [String], !fs.isEmpty {
+                targets = fs.map { URL(fileURLWithPath: ($0 as NSString).isAbsolutePath ? $0 : d + "/" + $0) }
+            } else if let fs = data?.提升画质记录?.last?.文件, !fs.isEmpty {
+                targets = fs.map { URL(fileURLWithPath: ($0 as NSString).isAbsolutePath ? $0 : d + "/" + $0) }
+            }
+        } else if rel == "成片" {
+            if let f = justRendered {
+                targets = [URL(fileURLWithPath: (f as NSString).isAbsolutePath ? f : d + "/" + f)]
+            } else if let f = data?.成片?.last?.文件 {
+                targets = [URL(fileURLWithPath: d + "/" + f)]
+            }
+        } else if rel == "样张", let sdir = samples?.目录 {
+            targets = [URL(fileURLWithPath: (sdir as NSString).isAbsolutePath ? sdir : d + "/" + sdir)]
+        }
+        targets = targets.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !targets.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(targets)
+        } else {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     // MARK: 视图
@@ -912,6 +1299,9 @@ final class AppStore {
         h.combine(layer.rawValue); h.combine(showRegion); h.combine(selPatch); h.combine(samples?.目录); h.combine(samples?.帧.count)
         h.combine(maskTick); h.combine(drag?.points.count); h.combine(brushSize); h.combine(tool == .brush || tool == .region ? hover?.debugDescription : nil)
         h.combine(showRisk); h.combine(playingPreview); h.combine(preview?.fresh); h.combine(showRaw)
+        h.combine(inspectorMode.rawValue); h.combine(pickingKeyColor); h.combine(data?.upscale.模糊笔画?.count)
+        h.combine(data?.upscale.模糊跟踪?.指纹); h.combine(upscaleBlurMasks.count)
+        h.combine(facePaths.count); h.combine(facePeople)
         return h.finalize()
     }
 
@@ -922,10 +1312,37 @@ final class AppStore {
         await cmd("box_set", ["box": b, isIn ? "in_frame" : "out_frame": clear ? NSNull() : frame as Any])
     }
 
-    /// 设跟踪点：引擎从这一帧往前往后跟这个点，颜色块跟着平移（结果写成关键帧，可撤销）
-    func startTrack(at p: CGPoint) async {
+    /// 设跟踪点：
+    /// - 选中的是手画/点选遮罩，或尚未选颜色块，或选中的是人脸涂绿/外部遮罩块：在当前帧加 SAM 2 + 光流栓绳跟踪锚点（⇧ 点 = 排除点）
+    /// - 选中的是普通矩形颜色块：引擎从这一帧往前往后光流跟踪，颜色块跟着平移
+    func startTrack(at p: CGPoint, neg: Bool = false) async {
+        guard let d = dir, let pd = data else { return }
+        // ⇧/右键 = 排除点：不管现在选的是什么块、有没有绿点，都按遮罩跟踪点处理
+        let useHandPoint = neg || (block == nil || block?.isHand == true || block?.isFace == true || block?.遮罩 != nil)
+        if useHandPoint {
+            var args: [String: Any] = ["frame": frame, "point": [Double(p.x), Double(p.y)], "neg": neg]
+            if let c = block, c.isHand {
+                args["block"] = c.编号
+            } else {
+                guard let b = pd.导出框.last(where: { $0.rect.contains(p) }) ?? box else {
+                    status = "先按 B 画一个导出框，再在框内点选要遮罩跟踪的目标位置"
+                    return
+                }
+                args["box"] = b.编号; args["color"] = newColor; selBox = b.编号
+            }
+            if let r = await cmd("hand_point_add", args), let id = r["颜色块"] as? Int {
+                selBlock = id
+                let posN = r["正点数"] as? Int ?? 1
+                let negN = r["排除点数"] as? Int ?? 0
+                let total = data?.导出框.flatMap(\.颜色块).first { $0.编号 == id }?.手画?.提示帧.values.reduce(0) { $0 + ($1.点?.count ?? 0) } ?? posN
+                status = total == 0
+                    ? "遮罩 \(id) 已记排除点（红 \(negN)）：再左键在目标上点至少一个绿色跟踪点，才能开始跟踪"
+                    : "遮罩 \(id) 已记锚点（正点 \(posN) · 排除点 \(negN)）：可继续点选（⇧/右键=排除背景），点「开始跟踪」即锁定目标防跑偏"
+            }
+            return
+        }
         tool = .select
-        guard let d = dir, let c = selBlock else { status = "先选一块颜色块"; return }
+        guard let c = selBlock else { status = "先选一块颜色块"; return }
         do {
             let j = engine.json(try await engine.post("/job", ["dir": d, "type": "track", "source": "Peter",
                                                               "args": ["block": c, "frame": frame, "point": [p.x, p.y]]]))
@@ -938,9 +1355,24 @@ final class AppStore {
 
     // MARK: 手画遮罩
 
-    /// 画完一笔（松开鼠标）：选中的是手画遮罩就加到它上面，否则在导出框里新建一块（颜色 = 现在选的颜色）
+    /// 画完一笔（松开鼠标）：
+    /// - 若当前在「转深度」模式：加进「手涂模糊保护区」（画过的地方不转深度、只加高斯模糊，⇧ 擦除）
+    /// - 否则在「打补丁」模式：选中的是手画遮罩就加到它上面，否则在导出框里新建一块（颜色 = 现在选的颜色）
     func addStroke(_ d: Drag) async {
         guard let pd = data, !d.points.isEmpty else { return }
+        if inspectorMode == .depth {
+            if (pd.upscale.路线 ?? "人头模糊") != "人头模糊" {
+                await setUpscale(["路线": "人头模糊"])
+            }
+            let st: [String: Any] = ["粗": brushSize, "擦": d.erase, "点": d.points.map { [Double($0.x), Double($0.y)] }]
+            if let r = await cmd("upscale_stroke_add", ["stroke": st, "frame": frame]), let n = r["笔数"] as? Int {
+                upscaleBlurMasks.removeAll()
+                await refreshUpscalePlan()
+                status = d.erase ? "第 \(frame) 帧已擦除部分手涂模糊区（共 \(n) 笔），点「跟踪选区」即可更新逐帧跟踪"
+                                 : "第 \(frame) 帧已手涂模糊区（共 \(n) 笔），点「跟踪选区」让选区逐帧跟着动"
+            }
+            return
+        }
         var args: [String: Any] = ["frame": frame,
                                    "stroke": ["粗": brushSize, "擦": d.erase, "点": d.points.map { [Double($0.x), Double($0.y)] }]]
         if let c = block, c.isHand { args["block"] = c.编号 }
@@ -986,7 +1418,7 @@ final class AppStore {
     func prefetchMasks() {
         maskPrefetch?.cancel()
         guard let pd = data, let d = dir else { return }
-        let ids = pd.导出框.flatMap(\.颜色块).filter { $0.遮罩 != nil }.map(\.编号)
+        let ids = pd.导出框.flatMap(\.颜色块).filter { $0.遮罩 != nil || $0.isFace }.map(\.编号)
         guard !ids.isEmpty else { return }
         let rev = pd.版本, start = frame, n = N
         maskPrefetch = Task { [weak self] in
@@ -997,6 +1429,39 @@ final class AppStore {
                 }
             }
         }
+    }
+
+    private var blurMaskPrefetch: Task<Void, Never>?
+    func prefetchUpscaleBlurMasks() {
+        blurMaskPrefetch?.cancel()
+        guard let pd = data, let d = dir, pd.upscale.模糊跟踪?.文件 != nil else { return }
+        let rev = pd.版本, start = frame, n = N
+        blurMaskPrefetch = Task { [weak self] in
+            for k in 0..<n {
+                guard let self, !Task.isCancelled, self.dir == d, self.data?.版本 == rev else { return }
+                await self.fetchUpscaleBlurMask(frame: (start + k) % n)
+            }
+        }
+    }
+
+    func fetchUpscaleBlurMask(frame n: Int) async {
+        guard let d = dir, let pd = data, pd.upscale.模糊跟踪?.文件 != nil else { return }
+        let rev = pd.版本
+        if let m = upscaleBlurMasks[n], m.rev == rev { return }
+        guard let (png, h) = try? await engine.getWithHeaders("/upscale/blur_mask", ["dir": d, "n": "\(n)"]),
+              let src = CGImageSourceCreateWithData(png as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              let cs = h["x-crop"]?.split(separator: ",").compactMap({ Double($0) }), cs.count == 4, dir == d else { return }
+        upscaleBlurMasks[n] = MaskImage(rev: rev, image: img, rect: CGRect(x: cs[0], y: cs[1], width: cs[2], height: cs[3]))
+        if n == frame || playing { maskTick += 1 }
+    }
+
+    func runUpscaleBlurTrack() async {
+        guard let d = dir else { return }
+        do {
+            let j = engine.json(try await engine.post("/job", ["dir": d, "type": "upscale_blur_track", "source": "Peter", "args": [String: Any]()]))
+            if let id = j["id"] as? String { jobs[id] = JobInfo(id: id, type: "upscale_blur_track", state: "queued", dir: d) }
+            status = "正在逐帧跟踪手涂模糊选区…"
+        } catch { alert = "模糊选区跟踪：\(error.localizedDescription)" }
     }
 
     /// 某块第 n 帧的形状（灰度图 + 裁切），存进 masks
@@ -1044,12 +1509,25 @@ final class AppStore {
         if let id = selBlock { await cmd("block_set", ["block": id, "color": c]) }
     }
 
-    /// 在访达里打开 工程/导出 文件夹
+    /// 在访达里打开 工程/导出 文件夹，并自动高亮选中刚导出的文件（或最新一批导出文件）
     func openExportFolder() {
         guard let d = dir else { return }
         let u = URL(fileURLWithPath: d + "/导出", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(u)
+        var targets: [URL] = []
+        if let ps = justExportedPaths, !ps.isEmpty {
+            targets = ps.map { URL(fileURLWithPath: ($0 as NSString).isAbsolutePath ? $0 : d + "/" + $0) }
+        } else if let fs = justExported, !fs.isEmpty {
+            targets = fs.map { URL(fileURLWithPath: d + "/导出/" + $0) }
+        } else if let segs = data?.导出档案.last?.段, !segs.isEmpty {
+            targets = segs.map { URL(fileURLWithPath: d + "/" + $0.文件) }
+        }
+        targets = targets.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !targets.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(targets)
+        } else {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     func revealInFinder(_ rel: String) {

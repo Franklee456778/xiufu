@@ -248,3 +248,43 @@ def test_audio_from_video(media, tmp_path):
     w = str(tmp_path / '纯音频.wav')
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', w], check=True)
     assert 'from' not in P.apply('audio_set', {'file': w}) and P.data['音频'] == w     # 本来就是音频：直接用
+
+
+def test_highlight_ring_dark_hair_guard_and_escape_hatch(media, tmp_path):
+    """1) 高亮窄跨度外圈拟合增益+偏移时，斜率范围与跨度护栏防止暗部黑发偏色；
+    2) 纯数据逃生舱：外部软 Alpha 替换区遮罩 (.npy) 与 DTW 逐帧帧映射直通合成与单帧预览。"""
+    from xiufu import auto
+    _, orig, patch, O = media
+    # 1. 验证 auto.pick_color_mode 在高亮窄跨度背景（0.72~0.78）+ 核心区黑发（0.04）时回退或锁紧斜率
+    om = np.full((H, W), 0.75, np.float32)
+    om += np.linspace(-0.02, 0.02, W, dtype=np.float32)[None, :]
+    core = np.zeros((H, W), bool); core[50:120, 100:200] = True
+    om[core] = 0.04
+    an = {'gain': 1.04, 'om': om, 'ok': np.ones((H, W), bool)}
+    c_mode, note = auto.pick_color_mode(an, core, [[90, 40, 210, 130]], {'外圈': [10, 28]}, 6, 0, 0)
+    assert c_mode['方式'] == '只偏移' and note and '跨度' in note
+    an2 = {'gain': 1.12, 'om': om, 'ok': np.ones((H, W), bool)}
+    c_mode2, _ = auto.pick_color_mode(an2, core, [[90, 40, 210, 130]], {'外圈': [10, 28]}, 6, 0, 0)
+    assert c_mode2['方式'] == '增益+偏移' and '斜率范围' in c_mode2
+
+    # 2. 验证外部软 Alpha 替换区遮罩 + DTW 帧映射（无需试验工序、无需矩形替换区）
+    P = Project.create(str(tmp_path / '逃生舱工程'), orig, shot='15镜')
+    P.apply('patch_import', {'files': [patch], 'starts': [0]})
+    P.apply('param_set', {'path': '补丁.0.变换', 'value': {'缩放': 1.0, '旋转': 0.0, 'tx': 0.0, 'ty': 0.0}})
+    P.apply('param_set', {'path': '工作区', 'value': [0, 0, W, H]})
+    soft = np.zeros((N, 1, 80, 140), np.uint8)
+    soft[:, 0, 20:60, 20:60] = 255
+    np.save(str(tmp_path / 'soft.npy'), soft)
+    P.apply('asset_add', {'name': '外部软遮罩', 'file': str(tmp_path / 'soft.npy'), 'crop': [80, 40, 140, 80], 'objects': ['主头']})
+    P.apply('param_set', {'path': '补丁.0.替换区遮罩', 'value': '外部软遮罩#主头'})
+    P.apply('param_set', {'path': '补丁.0.调色', 'value': {'方式': '增益+偏移', '斜率范围': [0.97, 1.03], '最小跨度': 0.16}})
+    fmap = [min(N - 1, max(0, i // 2)) for i in range(N)]
+    P.apply('param_set', {'path': '补丁.0.段.0.帧映射', 'value': fmap})
+    assert P.problems() == []
+    T = 任务(P.compose_cfg(), say=lambda s: None); T.prepare()
+    fr10 = T.compose(O[10], 10)[0]
+    fr10_one = T.compose_one(10)
+    assert np.abs(fr10 - fr10_one).max() < 1e-5
+    # 软遮罩内（[100..140, 60..100]，落在 RED 区）换成补丁红块，软遮罩外（GREEN 区 [180..210, 60..90]）保留原片！
+    assert fr10[80, 120, 0] > 0.9 and fr10[80, 120, 1] < 0.1
+    assert np.abs(fr10[75, 195] - O[10][75, 195]).max() < 1e-5

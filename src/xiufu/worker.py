@@ -39,6 +39,10 @@ def main(job_file):
         from .export import run
         emit('result', run(a['args'], a['outs'], progress=progress, say=say))
         return
+    if t == 'upscale_blur_track':
+        from .upscale import track_blur
+        emit('result', track_blur(a, progress=progress, say=say))
+        return
     if t == 'upscale':       # 提升画质素材（深度 / 人头模糊）
         from .upscale import run
         emit('result', run(a, progress=progress, say=say))

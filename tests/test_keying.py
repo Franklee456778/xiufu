@@ -54,3 +54,30 @@ def test_transparent_output(keyed):
                        capture_output=True).stdout
     a = np.frombuffer(b, np.uint16).reshape(4, H, W)[3].astype(np.float32) / 65535
     assert np.abs(a - al0).max() < 0.002                                                       # 透明通道原样（12 位）
+
+
+def test_builtin_multicolor_keyer_green_blue_and_custom():
+    """免装 Fusion 内置多色发丝抠像：同时验证绿幕、蓝幕与自选洋红/青幕的半透明发丝还原、前景保实心与去溢色。"""
+    H0, W0 = 64, 64
+    yy, xx = np.mgrid[:H0, :W0]
+    true_alpha = np.clip((20.0 - np.hypot(xx - 32, yy - 32)) / 5.0, 0.0, 1.0).astype(np.float32)
+    fg_true = np.zeros((H0, W0, 3), np.float32)
+    fg_true[...] = (0.78, 0.56, 0.44)   # 人物肤色
+
+    for mode, screen in (('自动绿幕', (0.06, 0.78, 0.10)),
+                         ('自动蓝幕', (0.07, 0.16, 0.82)),
+                         ('自选洋红', (0.76, 0.08, 0.72))):
+        bg = np.float32(screen)
+        comp = fg_true * true_alpha[..., None] + bg * (1.0 - true_alpha[..., None])
+        if mode != '自选洋红':
+            det_bg = keying.auto_screen_from_samples([comp], mode)
+            assert np.linalg.norm(np.float32(det_bg) - bg) < 0.05
+        else:
+            det_bg = list(screen)
+        fg_out, al_out = keying.builtin_key_frame(comp, det_bg, low=0.04, high=0.96, spill=1.0)
+        # 背景处全透明，主体核心全实心，半透明发丝边缘线性跟随 true_alpha，且边缘无幕色残留
+        assert al_out[2, 2] == 0.0 and al_out[32, 32] == 1.0
+        semi = (true_alpha > 0.25) & (true_alpha < 0.75)
+        assert semi.any() and np.abs(al_out[semi] - true_alpha[semi]).mean() < 0.08
+        assert np.abs(fg_out[32, 32] - fg_true[32, 32]).max() < 0.02
+        assert np.abs(fg_out[semi].mean(0) - fg_true[32, 32]).max() < 0.08

@@ -93,10 +93,14 @@ def base_mask(base, crop, path):
 
 
 def prompt_mask(hand, k, path):
-    """第 k 个提示帧画好的形状（裁切大小 uint8，0 / 255）。"""
+    """第 k 个提示帧画好的形状（裁切大小 uint8，0 / 255）。若该帧只点了跟踪锚点还没画笔画，生成锚点圆供预览与外接框计算。"""
     crop = hand['裁切']; e = hand['提示帧'][str(k)]
     m = base_mask(e['底'], crop, path) if e.get('底') else np.zeros((crop[3], crop[2]), np.uint8)
-    return draw(m, e['笔画'], crop)
+    m = draw(m, e.get('笔画') or [], crop)
+    if not m.any() and e.get('点'):
+        pts_strokes = [{'粗': 28.0, '擦': False, '点': [pt]} for pt in e['点']]
+        m = draw(m, pts_strokes, crop)
+    return m
 
 
 def keys(hand):
@@ -188,7 +192,7 @@ class Painter:
 
 
 def job_args(P, block, jid):
-    """跟踪任务的参数：每个提示帧画成 png（裁切大小），交给 SAM 2（双向、不跑第二遍）。"""
+    """跟踪任务的参数：支持「纯点选跟踪点（正点 + 排除点）」「纯笔刷手画」以及「笔刷 + 跟踪锚点混合约束」三种提示交给 SAM 2 + 光流锚点防跑飞。"""
     import os
     from . import sam
     from .project import ProjectError
@@ -199,27 +203,176 @@ def job_args(P, block, jid):
     out = os.path.join(P.dir, '缓存', '素材', name, f'提示_{jid}')
     os.makedirs(out, exist_ok=True)
     prompts = []
+    anchors_pos = []
+    anchors_neg = []
+    use_two_pass = False
+    x0, y0 = h['裁切'][0], h['裁切'][1]
     for k in keys(h):
-        m = prompt_mask(h, k, P.path)
-        if not m.any(): raise ProjectError(f'第 {k} 帧画的形状是空的（擦光了）：先在这一帧画上，或清掉这一帧')
-        f = os.path.join(out, f'f{k:05d}.png'); cv2.imwrite(f, m)
-        prompts.append({'对象': 0, '帧': k, '遮罩文件': f})
-    a = sam.job_args(P, name, {'画面': '原片', '裁切': h['裁切'], '对象': ['遮罩'], '提示': prompts, '第二遍': None, '双向': True,
+        e = h['提示帧'][str(k)]
+        pos = [[float(px), float(py)] for px, py in (e.get('点') or [])]
+        neg = [[float(px), float(py)] for px, py in (e.get('排除') or [])]
+        for px, py in pos: anchors_pos.append([int(k), [px - x0, py - y0]])
+        for px, py in neg: anchors_neg.append([int(k), [px - x0, py - y0]])
+        has_strokes = bool(e.get('笔画') or e.get('底'))
+        if has_strokes:
+            m = base_mask(e['底'], h['裁切'], P.path) if e.get('底') else np.zeros((h['裁切'][3], h['裁切'][2]), np.uint8)
+            m = draw(m, e.get('笔画') or [], h['裁切'])
+            if neg:
+                # 若用户在笔刷旁点了排除点，自动把排除点周围笔刷不小心涂到的背景擦干净
+                m = draw(m, [{'粗': 20.0, '擦': True, '点': [pt]} for pt in neg], h['裁切'])
+            if not m.any() and not pos:
+                raise ProjectError(f'第 {k} 帧画的形状是空的（擦光了）：先在这一帧画上或点个跟踪点，或清掉这一帧')
+            if m.any():
+                # 自动在实心遮罩内部提取中心特征锚点（即便用户没手点跟踪点，也有光流栓绳防遮罩跑飞）
+                if not pos:
+                    ys, xs = np.nonzero(cv2.erode(m, np.ones((5, 5), np.uint8)) if (m > 0).sum() > 80 else m)
+                    if len(ys):
+                        anchors_pos.append([int(k), [float(np.median(xs)), float(np.median(ys))]])
+                f = os.path.join(out, f'f{k:05d}.png'); cv2.imwrite(f, m)
+                prompts.append({'对象': 0, '帧': k, '遮罩文件': f})
+                continue
+        if not pos:
+            if neg: continue                 # 这一帧只点了排除点：不单独当提示帧，只用来擦掉漫到背景上的部分
+            raise ProjectError(f'第 {k} 帧既没有有效笔画也没有正跟踪点：请先点一个跟踪点或画一笔')
+        prompts.append({'对象': 0, '帧': k, '点': pos, '排除': neg})
+        use_two_pass = True
+    if not prompts:
+        raise ProjectError('只有红色排除点：还要在目标上点至少一个绿色跟踪点（或画一笔），才能开始跟踪')
+
+    a = sam.job_args(P, name, {'画面': '原片', '裁切': h['裁切'], '对象': ['遮罩'], '提示': prompts,
+                               '第二遍': '自动' if use_two_pass else None, '双向': True,
                                '模型': h.get('模型') or '大'}, jid)
-    a.update({'手画': True, '颜色块': block, '指纹': fingerprint(h), '提示目录': out})
+    a.update({'手画': True, '颜色块': block, '指纹': fingerprint(h), '提示目录': out,
+              '正锚点': anchors_pos, '负锚点': anchors_neg})
     return a
 
 
+def _apply_anchor_tether(M, fdir, anchors_pos, anchors_neg, prompt_frames, say=print):
+    """光流锚点栓绳（Anchor Tether）：
+    用多帧双向自适应光流紧跟目标上的跟踪点，逐帧：
+    1. 剔除跳到旁人或背景上、与跟踪锚点不相连的飞散连通域；
+    2. 抑制遮罩往背景墙面「漏油」暴涨（面积突增 >2.5 倍时自动按锚点包络收束）；
+    3. 擦除漫到负排除点轨迹上的背景渗漏。"""
+    import os
+    from . import track
+    N, _, H, W = M.shape
+    if not anchors_pos or not os.path.isdir(fdir):
+        return 0
+    jpgs = [os.path.join(fdir, f'{i:05d}.jpg') for i in range(N)]
+    if not all(os.path.exists(p) for p in jpgs):
+        return 0
+    # 降采样到 ≤640 长边跑高速金字塔光流锚点轨迹
+    s = min(1.0, 640.0 / max(W, H))
+    gw, gh = max(16, int(round(W * s))), max(16, int(round(H * s)))
+    grays = []
+    for p in jpgs:
+        im = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+        if im is None: return 0
+        grays.append(cv2.resize(im, (gw, gh), interpolation=cv2.INTER_AREA) if s < 1.0 else im)
+
+    # 按不同起始提示点分组或合并成主锚点轨迹（支持同一帧点多个部位，如头+发髻）
+    by_frame = {}
+    for fi, pt in anchors_pos:
+        if 0 <= fi < N:
+            by_frame.setdefault(int(fi), []).append([pt[0] * s, pt[1] * s])
+    if not by_frame:
+        return 0
+    max_pts = max(len(v) for v in by_frame.values())
+    pos_trajs = []
+    for idx in range(max_pts):
+        chain = [(fi, pts[min(idx, len(pts) - 1)]) for fi, pts in sorted(by_frame.items())]
+        tr = track.track_multi_anchors(grays, chain, R=max(18.0, 28.0 * s))
+        if tr is not None:
+            pos_trajs.append(tr / s)
+
+    neg_trajs = []
+    for fi, pt in (anchors_neg or []):
+        if 0 <= fi < N:
+            tr, bad = track.track_point(grays, int(fi), np.float32([pt[0] * s, pt[1] * s]), R=max(16.0, 22.0 * s))
+            neg_trajs.append((tr / s, bad))
+
+    # 参考提示帧（或传播首帧）的目标尺度与面积
+    ref_areas = [float((M[fi, 0] > 127).sum()) for fi in by_frame if (M[fi, 0] > 127).sum() > 25]
+    if not ref_areas:
+        nz = [float((M[i, 0] > 127).sum()) for i in range(N) if (M[i, 0] > 127).sum() > 25]
+        ref_areas = [float(np.median(nz))] if nz else [400.0]
+    med_area = float(np.median(ref_areas))
+    eq_r = max(24.0, float(np.sqrt(med_area / np.pi)))
+    tether_tol = max(28.0, eq_r * 0.85)       # 锚点容许连通半径
+    max_env_r = max(48.0, eq_r * 2.25)        # 防背景漏油最大包络半径
+
+    fixed_frames = 0
+    pset = set(prompt_frames)
+    for n in range(N):
+        if n in pset: continue
+        cur = M[n, 0]
+        bmask = (cur > 127).astype(np.uint8)
+        if not bmask.any(): continue
+        pts_n = [ (float(tr[n, 0]), float(tr[n, 1])) for tr in pos_trajs ]
+
+        # 1) 负排除点擦除背景粘连
+        for ntr, nbad in neg_trajs:
+            if not nbad[n]:
+                nx, ny = int(round(ntr[n, 0])), int(round(ntr[n, 1]))
+                if 0 <= nx < W and 0 <= ny < H:
+                    cv2.circle(bmask, (nx, ny), int(max(6, round(eq_r * 0.18))), 0, -1)
+
+        # 2) 多连通域过滤：只保留与正跟踪点相连或紧邻的连通块（砍掉飞去别人身上的孤岛）
+        num_c, labels, stats, _ = cv2.connectedComponentsWithStats(bmask)
+        changed = False
+        if num_c > 2:
+            keep = np.zeros(num_c, bool)
+            for px, py in pts_n:
+                ix, iy = min(max(0, int(round(px))), W - 1), min(max(0, int(round(py))), H - 1)
+                lb = int(labels[iy, ix])
+                if lb > 0:
+                    keep[lb] = True
+                else:
+                    # 锚点恰好落在边缘外一点点：在 tether_tol 邻域内找最近连通域
+                    r_i = int(round(tether_tol))
+                    sub = labels[max(0, iy - r_i):min(H, iy + r_i + 1), max(0, ix - r_i):min(W, ix + r_i + 1)]
+                    u = np.unique(sub)
+                    for ul in u:
+                        if ul > 0: keep[int(ul)] = True
+            if keep.any() and not keep[1:].all():
+                bmask = keep[labels].astype(np.uint8)
+                changed = True
+
+        # 3) 背景漏油暴涨抑制：若面积突然暴涨超过参考面积 2.5 倍，用正锚点包络收束
+        if float(bmask.sum()) > med_area * 2.5:
+            env = np.zeros((H, W), np.uint8)
+            for px, py in pts_n:
+                cv2.circle(env, (int(round(px)), int(round(py))), int(round(max_env_r)), 1, -1)
+            clamped = bmask & env
+            if clamped.sum() >= med_area * 0.25:
+                bmask = clamped
+                changed = True
+
+        if changed:
+            M[n, 0] = np.where(bmask > 0, np.maximum(cur, 200), 0).astype(np.uint8)
+            fixed_frames += 1
+
+    if fixed_frames:
+        say(f'锚点防跑飞约束：已修正 {fixed_frames} 帧漂移/背景粘连连通域')
+    return fixed_frames
+
+
 def run(a, progress=None, say=print):
-    """SAM 2 跟完，提示帧换成画的形状（精确的边），存成新文件。"""
+    """SAM 2 跟完，手画提示帧换成画的精确边，并执行光流锚点防跑飞约束，存成新文件。"""
     import os, time
     from . import sam
     t0 = time.time()
     r = sam.run(a, progress, say)
     M = np.array(np.load(r['文件']))
+    mask_prompt_frames = []
     for p in a['提示']:
-        m = cv2.imread(p['mask'], cv2.IMREAD_GRAYSCALE)
-        M[p['frame'], p['obj']] = np.where(m > 0, 255, 0)
+        if p.get('mask'):
+            m = cv2.imread(p['mask'], cv2.IMREAD_GRAYSCALE)
+            if m is not None:
+                M[p['frame'], p['obj']] = np.where(m > 0, 255, 0)
+                mask_prompt_frames.append(int(p['frame']))
+    if a.get('正锚点'):
+        _apply_anchor_tether(M, os.path.join(a['out'], '帧'), a['正锚点'], a.get('负锚点'), mask_prompt_frames, say=say)
     f = os.path.join(a['out'], f'手画_{a["job"]}.npy'); np.save(f, M)
     r['范围框'] = track_box(M, a['裁切'])
     r['报告'] = sam._report(M, a['对象'])

@@ -6,9 +6,30 @@
 import AVFoundation
 import CoreGraphics
 
-struct MediaCheck {
+struct MediaCheck: Codable {
     var offset: Int?          // 引擎第 n 帧 = 系统时间轴上第 n + offset 帧；nil = 不能直接播原片
     var reason: String
+}
+
+/// 核对过的原片记在本机（按 路径 + 大小 + 修改时间）：同一个文件下次打开不用再核对帧号（要解十几帧，1–3 秒）
+enum MediaCheckCache {
+    private static let key = "mediaChecks"
+    static func fileKey(_ path: String, extra: String) -> String? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = a[.size] as? NSNumber, let m = a[.modificationDate] as? Date else { return nil }
+        return "\(path)|\(size.int64Value)|\(Int64(m.timeIntervalSince1970 * 1000))|\(extra)"
+    }
+    static func get(_ k: String) -> MediaCheck? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key)?[k] as? Data else { return nil }
+        return try? JSONDecoder().decode(MediaCheck.self, from: d)
+    }
+    static func set(_ k: String, _ c: MediaCheck) {
+        guard c.offset != nil, let d = try? JSONEncoder().encode(c) else { return }   // 只记「能直接播」的结果；失败的下次再核
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        if all.count > 300 { all.removeAll() }
+        all[k] = d
+        UserDefaults.standard.set(all, forKey: key)
+    }
 }
 
 @MainActor

@@ -121,7 +121,7 @@ def analyze(a, progress=None, say=print):
     # 替换区整段不变，必须每一段都覆盖到（各段变换不同时，只被一段盖住的地方不能用）
     every = np.logical_and.reduce([_footprint(sg['w'], sg['h'], M, (w, h)) for sg, M in zip(segs, Ms)])
     return dict(med=med, p95=p95, trans=np.where(every, trans, 0), tex=tex, ok=~np.isnan(med) & every, ws=ws, frame=(W, H), res=res, keep=keep, step=step, samples=len(diffs),
-                D16=np.stack(diffs), ns=ns,
+                D16=np.stack(diffs), ns=ns, om=om,
                 gain=float(np.median(gains)))
 
 
@@ -371,6 +371,43 @@ def region_with_fallback(an, core, f):
     raise RuntimeError('替换区放不下：颜色块几乎占满了补丁画面，四周没有地方放接缝。导出框画大一点（颜色块四周多留一圈），或手动设替换区')
 
 
+def pick_color_mode(an, core, rects, ref_cfg, f, X0, Y0):
+    """根据全局亮度比与外圈调色参照的亮度跨度选择调色策略，防止高亮窄跨度背景拟合斜率失控导致暗部外推偏色。"""
+    g = float(an['gain'])
+    if abs(g - 1) < 0.03:
+        return {'方式': '只偏移', '平滑': 9}, None
+    om = an.get('om')
+    if om is None:
+        return {'方式': '增益+偏移', '去掉最差': 0.2, '平滑': 9}, None
+    H, W = om.shape
+    rm = np.zeros((H, W), bool)
+    if '外圈' in ref_cfg:
+        r0, r1 = ref_cfg['外圈']
+        reg = np.zeros((H, W), np.uint8)
+        for r in rects: reg[r[1]:r[3], r[0]:r[2]] = 1
+        d = cv2.distanceTransform(1 - reg, cv2.DIST_L2, 5)
+        rm = (d >= r0) & (d <= r1) & an['ok']
+    else:
+        for bx0, by0, bx1, by1 in ref_cfg.get('框', []):
+            rm[max(0, by0 - Y0):min(H, by1 - Y0), max(0, bx0 - X0):min(W, bx1 - X0)] = True
+        rm &= an['ok']
+    if rm.sum() < 50:
+        return {'方式': '只偏移', '平滑': 9}, '外圈有效参照像素不足，回退为只偏移'
+    ref_vals = om[rm]
+    span = float(np.percentile(ref_vals, 90) - np.percentile(ref_vals, 10))
+    ref_p10 = float(np.percentile(ref_vals, 10))
+    core_p10 = float(np.percentile(om[core], 10)) if core.any() else ref_p10
+    if span < 0.18 and abs(g - 1) < 0.08:
+        return {'方式': '只偏移', '平滑': 9}, f'外圈参照亮度跨度较窄（{span:.2f}），自动回退为只偏移防暗部外推偏色'
+    lo = round(min(0.97, max(0.85, g - 0.03)), 3)
+    hi = round(max(1.03, min(1.18, g + 0.03)), 3)
+    if span < 0.25 or (ref_p10 - core_p10) > 0.20:
+        lo, hi = (0.97, 1.03) if abs(g - 1) <= 0.06 else (lo, hi)
+        return ({'方式': '增益+偏移', '去掉最差': 0.2, '平滑': 9, '最小跨度': 0.16, '斜率范围': [lo, hi]},
+                f'外圈亮暗跨度有限（跨度 {span:.2f}），已约束增益斜率在 [{lo}, {hi}] 防暗部偏色')
+    return {'方式': '增益+偏移', '去掉最差': 0.2, '平滑': 9, '斜率范围': [lo, hi]}, None
+
+
 def run(a, progress=None, say=print):
     t0 = time.time()
     an = analyze(a, progress, say)
@@ -385,29 +422,36 @@ def run(a, progress=None, say=print):
     sc = region_scores(an, rects, core, f)
     sh, sh_params = sharpness(an, core, f)
     to = lambda r: [r[0] + X0, r[1] + Y0, r[2] + X0, r[3] + Y0]
+    ref_cfg = color_reference(an, rects, f, X0, Y0)[0]
+    color_cfg, color_note = pick_color_mode(an, core, rects, ref_cfg, f, X0, Y0)
     params = {'替换区': [to(r) for r in rects], '羽化': f,
-              '调色参照': color_reference(an, rects, f, X0, Y0)[0],
-              # 补丁整体亮度系数离 1 不远就只调偏移（第16、18镜实测接缝更稳）；差得多（曝光不同）才连增益一起拟合
-              '调色': ({'方式': '只偏移', '平滑': 9} if abs(an['gain'] - 1) < 0.03 else {'方式': '增益+偏移', '去掉最差': 0.2, '平滑': 9}),
+              '调色参照': ref_cfg,
+              '调色': color_cfg,
               '模糊': None, '锐化': 0, **sh_params}
     if len(a['段']) > 1:
         segs = a['段']; t = a['变换']
         ws_ = []
+        min_ov = 999999
         for k in range(len(segs) - 1):
             st0, st1 = segs[k]['起点'], segs[k + 1]['起点']
             n0 = min(segs[k]['n'], segs[k].get('可用帧数') or segs[k]['n'])     # Flow 多给的帧不是对着原片画的：只在导出的真实重叠里找
-            ws_.append([st1 + 6, st0 + n0 - 7])
+            ov = (st0 + n0) - st1
+            min_ov = min(min_ov, ov)
+            pad = 6 if ov >= 24 else max(1, (ov - 4) // 3)
+            ws_.append([st1 + pad, max(st1 + pad, st0 + n0 - pad - 1)])
         # 比较区：替换区外接框换到补丁像素坐标
         rx0 = min(r[0] for r in params['替换区']); ry0 = min(r[1] for r in params['替换区'])
         rx1 = max(r[2] for r in params['替换区']); ry1 = max(r[3] for r in params['替换区'])
         sc_ = t['缩放']; pw, ph = segs[0]['w'], segs[0]['h']
         cmp = [max(0, int((rx0 - t['tx']) / sc_)), max(0, int((ry0 - t['ty']) / sc_)),
                min(pw, int((rx1 - t['tx']) / sc_)), min(ph, int((ry1 - t['ty']) / sc_))]
-        params['交叉淡化'] = {'自动找': ws_, '长度': 12, '比较区': cmp, '曲线': '线性'}
-        # 两段是不同次生成的：不叠化，用慢衔接（第4镜 V4 转正，用户 10-21）；重叠太短才退回交叉淡化。
-        # 纹理 12 帧：第1镜（观众，不是脸）去运动逐帧突变，纹理 6 帧换的那两帧高出正常水平（0.70 对 ≤0.61），12 帧没有一帧高出；
-        # 第4镜那种脸（给了嘴、眼、头）用 6 帧
-        params['衔接'] = {'方式': '慢衔接', '纹理帧': 12, '形状帧': 24}
+        fade_len = 0 if min_ov <= 0 else min(12, max(1, min_ov - 2 if min_ov < 6 else min_ov - 4))
+        params['交叉淡化'] = {'自动找': ws_, '长度': fade_len, '比较区': cmp, '曲线': '余弦' if min_ov < 8 else '线性'}
+        # 多段有重叠补丁默认采用光流平滑剪辑（慢衔接：双向 DIS 光流中间形变 + 时域平滑 + 低频色差过渡）；无重叠紧接分段自动直切。
+        if min_ov >= 8:
+            shape_w = min(24, max(6, min_ov - 4))
+            tex_w = min(12, max(4, shape_w // 2))
+            params['衔接'] = {'方式': '慢衔接', '纹理帧': tex_w, '形状帧': shape_w}
     fades = pick_fades(an, rects, a.get('范围'), a['帧数'])
     params.update({k: (v['帧'] if v else None) for k, v in fades.items()})
     # 证据图：差值（95% 分位）+ 核心区（青）+ 别人（红）+ 替换区（紫）
@@ -428,6 +472,7 @@ def run(a, progress=None, say=print):
     cv2.imwrite(rf, (np.clip(risk / 12, 0, 1) * 255 + 0.5).astype(np.uint8))
     rep = {'补丁': a['补丁'], '核心区来自': how, '抽样': an['samples'], '替换区': params['替换区'], '台阶': len(rects),
            '调色': params['调色']['方式'], '亮度系数': round(an['gain'], 3),
+           **({'调色说明': color_note} if color_note else {}),
            '羽化': f, **sc, '清晰度': sh, '证据图': ev, '风险图': rf, '风险图框': [int(v) for v in an['ws']], '用时': round(time.time() - t0, 1)}
     say(f'自动求解：{rep}')
     for k, v in fades.items():

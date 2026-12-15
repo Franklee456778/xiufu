@@ -74,6 +74,63 @@ def upgrade(d):
     return d
 
 
+def _reclaim_stale_project_lock(lock_path):
+    """若工程 .lock 被已脱管的孤儿 xiufu 后台进程占用（非当前进程、非当前活动 server），自动结束该孤儿进程释放锁。"""
+    import signal, subprocess, time
+    my_pid = os.getpid()
+    cur_server_pid = None
+    try:
+        from .client import STATE_FILE
+        with open(STATE_FILE, encoding='utf-8') as f:
+            cur_server_pid = json.load(f).get('pid')
+    except Exception:
+        pass
+    pids = []
+    try:
+        with open(lock_path, encoding='utf-8') as f:
+            txt = f.read().strip()
+            if txt.isdigit(): pids.append(int(txt))
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(['/usr/sbin/lsof', '-t', lock_path], capture_output=True, text=True, timeout=3).stdout
+        for x in out.split():
+            if x.strip().isdigit(): pids.append(int(x.strip()))
+    except Exception:
+        pass
+    killed = []
+    for pid in sorted(set(pids)):
+        if pid <= 1 or pid == my_pid or (cur_server_pid and pid == cur_server_pid and cur_server_pid != my_pid):
+            # 若当前就是 server 进程 (my_pid == cur_server_pid)，那么任何 pid != my_pid 都是旧孤儿引擎！
+            continue
+        try:
+            cmd = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True, timeout=2).stdout
+        except Exception:
+            cmd = ''
+        if ('xiufu' in cmd.lower() or 'python' in cmd.lower()) and 'xiufu mcp' not in cmd.lower() and 'pytest' not in cmd.lower():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except OSError:
+                pass
+    if not killed:
+        return False
+    deadline = time.time() + 3.5
+    while time.time() < deadline:
+        alive = []
+        for p in killed:
+            try: os.kill(p, 0); alive.append(p)
+            except OSError: pass
+        if not alive:
+            return True
+        time.sleep(0.1)
+    for p in killed:
+        try: os.kill(p, signal.SIGKILL)
+        except OSError: pass
+    time.sleep(0.15)
+    return True
+
+
 class Project:
     def __init__(self, path, lock=True):
         self.dir = os.path.abspath(path)
@@ -82,12 +139,24 @@ class Project:
             raise ProjectError(f'不是工程文件夹（没有 project.json）：{self.dir}')
         self._lockfd = None
         if lock:
-            self._lockfd = open(os.path.join(self.dir, '.lock'), 'w')
+            lock_path = os.path.join(self.dir, '.lock')
+            self._lockfd = open(lock_path, 'a+')
             try:
                 fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                self._lockfd.close(); self._lockfd = None
-                raise LockedError(f'工程正被另一个引擎进程打开：{self.dir}')
+                if _reclaim_stale_project_lock(lock_path):
+                    try:
+                        fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self._lockfd.close(); self._lockfd = None
+                        raise LockedError(f'工程正被另一个引擎进程打开：{self.dir}')
+                else:
+                    self._lockfd.seek(0)
+                    holder = self._lockfd.read().strip()
+                    self._lockfd.close(); self._lockfd = None
+                    extra = f'（PID {holder}）' if holder else ''
+                    raise LockedError(f'工程正被另一个引擎进程{extra}打开：{self.dir}')
+            self._lockfd.seek(0); self._lockfd.truncate(); self._lockfd.write(str(os.getpid())); self._lockfd.flush()
         try:
             with open(self.file, encoding='utf-8') as f:
                 self.data = json.load(f)
@@ -297,7 +366,18 @@ class Project:
             safe_name(value, '镜号', allow_hash=True)
         if keys[0] == '补丁' and (len(keys) <= 2 or (len(keys) == 3 and keys[2] == '段')
                                   or any(k in ('文件', '原名', '原路径', '编号') for k in keys)):
-            raise ProjectError('补丁和补丁文件只能通过 patch_import 加；参数（替换区、变换、段.N.起点……）可以改')
+            raise ProjectError('补丁和补丁文件只能通过 patch_import 加；参数（替换区、替换区遮罩、变换、段.N.起点、段.N.帧映射……）可以改')
+        if keys[0] == '补丁' and keys[-1] == '替换区遮罩' and value is not None:
+            try:
+                nm, obj = parse_ref(value)
+                a = self._asset(d, nm)
+                if a.get('种类', '遮罩') != '遮罩': raise ProjectError(f'素材「{nm}」不是遮罩')
+                obj_index(a, obj)
+            except AssetError as e: raise ProjectError(str(e))
+            d['格式'] = max(d['格式'], 3)
+        if keys[0] == '补丁' and keys[-1] == '帧映射' and value is not None:
+            if not isinstance(value, list) or not value or not all(isinstance(x, (int, float)) and x >= 0 for x in value):
+                raise ProjectError('帧映射要是 ≥ 0 的数字列表（原片帧相对段起点 → 补丁段内帧号）')
         cur = d
         for k in keys[:-1]:
             cur = cur[k]
@@ -399,6 +479,43 @@ class Project:
         d.setdefault('提升画质记录', []).append(record)
         d['计数']['提升画质'] = max(d['计数'].get('提升画质', 0), record['编号'])
         return {'编号': record['编号']}
+
+    def _cmd_upscale_stroke_add(self, d, stroke, frames=None, frame=None):
+        """转深度「人头模糊+深度」手涂一笔模糊保护区（记录绘制帧号以支持逐帧跟踪；⇧ 擦除；可撤销）。"""
+        from . import handmask as hm
+        try: st = hm.norm_stroke(stroke)
+        except (ValueError, TypeError) as e: raise ProjectError(f'模糊笔画不对：{e}')
+        if frame is not None:
+            self._frame_ok(d, int(frame))
+            st['帧'] = int(frame)
+        if frames is not None: st['范围'] = self._frames_range(d, frames)
+        cur = dict((d.get('提升画质') or {}).get('设置') or {})
+        lst = list(cur.get('模糊笔画') or [])
+        lst.append(st)
+        cur['模糊笔画'] = lst
+        d['提升画质'] = {'设置': cur}
+        return {'笔数': len(lst)}
+
+    def _cmd_upscale_stroke_clear(self, d):
+        """清空转深度手涂模糊保护区的全部笔画与跟踪缓存记录（可撤销）。"""
+        cur = dict((d.get('提升画质') or {}).get('设置') or {})
+        n = len(cur.get('模糊笔画') or [])
+        cur.pop('模糊笔画', None)
+        cur.pop('模糊跟踪', None)
+        d['提升画质'] = {'设置': cur}
+        return {'清掉': n}
+
+    def _cmd_upscale_blur_track_apply(self, d, file, crop, frames_n, method, fingerprint, prompt_frames=None, elapsed=None):
+        """转深度手涂模糊区跟踪完后登记结果（引擎自己调用，可撤销）。"""
+        rel = self._rel(file)
+        cur = dict((d.get('提升画质') or {}).get('设置') or {})
+        cur['模糊跟踪'] = {
+            '文件': rel, '裁切': [int(v) for v in crop], '帧数': int(frames_n),
+            '方法': str(method), '指纹': str(fingerprint),
+            '提示帧': list(prompt_frames or []), '用时': elapsed,
+        }
+        d['提升画质'] = {'设置': cur}
+        return {'模糊跟踪': cur['模糊跟踪']}
 
     # ---------- 补丁时间（用哪几帧、整体挪几帧） ----------
     def _cmd_patch_range(self, d, patch, range=None, shift=0, clear=False):
@@ -581,7 +698,7 @@ class Project:
             else:
                 mk, bbox = self._mask_block(d, {k: v for k, v in sp.items() if k in maskpaint.DEFAULT or k == '引用'})
                 c['遮罩'] = mk; c['关键帧'] = [{'帧': None, '框': bbox}]
-        if rect is not None and (c.get('遮罩') or c.get('人脸')): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块不用 rect：要换形状就删掉重加')
+        if rect is not None and (c.get('遮罩') or c.get('人脸') not in (None, False)): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块不用 rect：要换形状就删掉重加')
         if rect is not None:
             c['关键帧'] = [{'帧': None, '框': self._rect(rect)}]
             c.pop('跟踪', None)
@@ -652,6 +769,62 @@ class Project:
         h['旧了'] = hm.stale(c)
         c['关键帧'] = [{'帧': None, '框': self._hand_bbox(c)}]
         return {'颜色块': block, '提示帧': hm.keys(h), '跟踪旧了': hm.stale(c)}
+
+    def _cmd_hand_point_add(self, d, frame, point, neg=False, block=None, box=None, color=None):
+        """给遮罩颜色块手动点选跟踪锚点（正点 = 要跟的目标部位；neg=True 排除点 = 紧挨着不能吃进去的背景/旁人）：
+        不仅可用 SAM 2 点提示直接扣出精准边缘，还会启动光流锚点防跑飞栓绳锁住目标连通域。block 不给时在导出框 box 里新建一块遮罩块。"""
+        from . import handmask as hm
+        self._frame_ok(d, frame)
+        W, H = d['原片']['宽'], d['原片']['高']
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ProjectError('跟踪点要传 [x, y] 原片像素坐标')
+        pt = [round(min(max(0.0, float(point[0])), W - 1.0), 1), round(min(max(0.0, float(point[1])), H - 1.0), 1)]
+        new = block is None
+        if new:
+            if box is None: raise ProjectError('新建点选遮罩要给 box（所在导出框编号）')
+            b = self._box(d, box)
+            no = d['计数']['颜色块'] + 1; d['计数']['颜色块'] = no
+            crop = hm.crop_for(b['框'], W, H)
+            c = {'编号': no, '颜色': self._color(color or '绿'), '关键帧': [{'帧': None, '框': [crop[0], crop[1], 1, 1]}],
+                 '遮罩': {'引用': [], **hm.DEFAULT}, '手画': {'裁切': crop, '提示帧': {}}}
+            b['颜色块'].append(c); block = no
+        else:
+            _, c = self._block(d, block)
+            if not c.get('手画'): raise ProjectError(f'颜色块 {block} 不是手画/点选遮罩块')
+            if color: c['颜色'] = self._color(color)
+        h = c['手画']; key = str(int(frame))
+        if key not in h['提示帧']:
+            h['提示帧'][key] = {'底': None, '笔画': [], '点': [], '排除': []}
+        e = h['提示帧'][key]
+        field = '排除' if neg else '点'
+        e.setdefault(field, []).append(pt)
+        h['提示帧'] = {k: h['提示帧'][k] for k in sorted(h['提示帧'], key=int)}
+        h['裁切'] = hm.grow_crop(h['裁切'], [{'粗': 36.0, '擦': False, '点': [pt]}], W, H)
+        h['旧了'] = hm.stale(c)
+        c['关键帧'] = [{'帧': None, '框': self._hand_bbox(c)}]
+        d['格式'] = max(d['格式'], 4)
+        return {'颜色块': block, '新建': new, '帧': int(frame), '正点数': len(e.get('点') or []),
+                '排除点数': len(e.get('排除') or []), '提示帧': [int(k) for k in h['提示帧']]}
+
+    def _cmd_hand_point_clear(self, d, block, frame=None):
+        """清掉遮罩颜色块在指定帧（不传 frame = 全部提示帧）的跟踪锚点与排除点；若该块无任何笔画/底仅靠点创建，清光后自动移除空块。"""
+        from . import handmask as hm
+        b, c = self._block(d, block)
+        h = c.get('手画')
+        if not h: raise ProjectError(f'颜色块 {block} 不是手画/点选遮罩块')
+        ks = [str(int(frame))] if frame is not None else list(h['提示帧'].keys())
+        for k in ks:
+            if k not in h['提示帧']: continue
+            e = h['提示帧'][k]
+            e.pop('点', None); e.pop('排除', None)
+            if not e.get('笔画') and not e.get('底') and len(h['提示帧']) > 1:
+                del h['提示帧'][k]
+        if all(not e.get('笔画') and not e.get('底') and not e.get('点') and not e.get('排除') for e in h['提示帧'].values()):
+            b['颜色块'] = [x for x in b['颜色块'] if x['编号'] != block]
+            return {'颜色块': block, '已移除空块': True, '提示帧': []}
+        h['旧了'] = hm.stale(c)
+        c['关键帧'] = [{'帧': None, '框': self._hand_bbox(c)}]
+        return {'颜色块': block, '提示帧': hm.keys(h)}
 
     # ---------- 替换区修改、审核（2026-10-21：软件定替换区，人整段看一遍预览，不对的地方用笔刷改）----------
     def _patch(self, d, patch):
@@ -759,7 +932,7 @@ class Project:
         """在第 frame 帧给颜色块打关键帧（已有就改）。rect 不给 = 用这一帧现在的位置（「打关键帧」按钮）。
         整段固定的块打第一个关键帧后就变成跟着走的块。"""
         _, c = self._block(d, block)
-        if c.get('遮罩') or c.get('人脸'): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块跟着形状走，不打关键帧')
+        if c.get('遮罩') or c.get('人脸') not in (None, False): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块跟着形状走，不打关键帧')
         self._frame_ok(d, frame)
         r = self._rect(rect) if rect is not None else [round(v, 2) for v in boxes.block_rect(c, frame)]
         ks = [k for k in c['关键帧'] if k['帧'] is not None and k['帧'] != frame]
@@ -779,7 +952,7 @@ class Project:
         """跟踪任务跑完后，把轨迹简化成的关键帧写进颜色块（引擎自己调用，来源记发起跟踪的人；可以撤销）。
         info 记跟踪点：帧、点、偏移（跟踪点相对颜色块左上角）、范围、可疑帧段。"""
         _, c = self._block(d, block)
-        if c.get('遮罩') or c.get('人脸'): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块跟着形状走，不用跟踪点')
+        if c.get('遮罩') or c.get('人脸') not in (None, False): raise ProjectError('按遮罩涂 / 人脸涂绿的颜色块跟着形状走，不用跟踪点')
         ks = []
         for k in keys:
             self._frame_ok(d, k['帧'])
@@ -844,7 +1017,7 @@ class Project:
 
     def _face_refresh(self, d):
         """人脸设置改了：人脸颜色块的外接框（界面画框、认补丁「颜色块以外比」用）按全段要涂的椭圆重算，裁在导出框里。"""
-        blocks = [(b, c) for b in d['导出框'] for c in b['颜色块'] if c.get('人脸')]
+        blocks = [(b, c) for b in d['导出框'] for c in b['颜色块'] if c.get('人脸') not in (None, False)]
         if not blocks: return
         bb = self.face_model(d).bbox()
         for b, c in blocks:
@@ -860,12 +1033,16 @@ class Project:
         rel = self._rel(file)
         tracks = face.link(face.load_det(self.path(rel)), d['原片']['高'])
         d['人脸'] = {'检测': rel, '椭圆': dict(face.SIZES['标准']), '人': face.people_default(tracks),
+                   **({'导出框': box} if box is not None else {}),
                    **{k: info[k] for k in ('任务', '检测用时', '帧数', '有脸帧') if k in info}}
         added = None
         if box is not None:
             b = self._box(d, box)
-            if not any(c.get('人脸') for c in b['颜色块']):
+            existing = next((c for c in b['颜色块'] if c.get('人脸') not in (None, False)), None)
+            if existing is None:
                 added = self._cmd_block_add(d, box, '绿', face=True)['颜色块']
+            else:
+                added = existing['编号']
         self._face_refresh(d)
         return {'人数': len(tracks), '人': self.face_model(d).summary(), **({'颜色块': added} if added else {})}
 
@@ -967,6 +1144,8 @@ class Project:
         if users: raise ProjectError(f'工序 {users} 还在用素材「{name}」')
         blocks = [c['编号'] for b in d['导出框'] for c in b['颜色块'] if any(r.rsplit('#', 1)[0] == name for r in (c.get('遮罩') or {}).get('引用', []))]
         if blocks: raise ProjectError(f'颜色块 {blocks} 还在用素材「{name}」')
+        patches = [p['名字'] for p in d['补丁'] if isinstance(p.get('替换区遮罩'), str) and p['替换区遮罩'].rsplit('#', 1)[0] == name]
+        if patches: raise ProjectError(f'补丁 {patches} 还在用素材「{name}」当替换区遮罩')
         d['素材'].remove(a)
         return {'素材': name}
 
@@ -1084,7 +1263,13 @@ class Project:
             if p.get('停用'): continue
             if not p.get('变换'): out.append(f'补丁 {i}（{p["名字"]}）没有空间映射：先 measure_run 再 measure_apply，或 param_set 补丁.{i}.变换')
             if any(s.get('起点') is None for s in p['段']): out.append(f'补丁 {i} 有段没有起点')
-            if not p.get('替换区'): out.append(f'补丁 {i} 没有替换区：param_set 补丁.{i}.替换区 = [[x0, y0, x1, y1], ...]（原片坐标）')
+            if not p.get('替换区') and not p.get('替换区遮罩'):
+                out.append(f'补丁 {i} 没有替换区：param_set 补丁.{i}.替换区 = [[x0, y0, x1, y1], ...] 或 补丁.{i}.替换区遮罩 = "素材名#对象"')
+            elif p.get('替换区遮罩'):
+                try:
+                    nm, obj = parse_ref(p['替换区遮罩'])
+                    obj_index(self._asset(self.data, nm), obj)
+                except (AssetError, ProjectError) as e: out.append(f'补丁 {i} 替换区遮罩：{e}')
             if len(p['段']) > 1 and not p.get('交叉淡化'): out.append(f'补丁 {i} 有多段但没有交叉淡化设置')
         return out
 
@@ -1113,8 +1298,14 @@ class Project:
         for p in d['补丁']:
             if p.get('停用'): continue
             q = {k: copy.deepcopy(v) for k, v in p.items() if k not in ('编号', '停用')}
-            q['段'] = [{'文件': self.path(s['文件']), '起点': s['起点'], **({'变换': s['变换']} if s.get('变换') else {})}
+            q['段'] = [{'文件': self.path(s['文件']), '起点': s['起点'],
+                       **({'变换': s['变换']} if s.get('变换') else {}),
+                       **({'帧映射': list(s['帧映射'])} if s.get('帧映射') else {})}
                       for s in p['段']]
+            if q.get('替换区遮罩'):
+                nm, obj = parse_ref(q['替换区遮罩'])
+                a = self._asset(d, nm)
+                q['_替换区遮罩'] = {'文件': self.path(a['文件']), '对象': obj_index(a, obj), '裁切': list(a['裁切']), '倍数': a.get('倍数', 1)}
             for t in q.get('替换区跟踪') or []:       # 跟踪过的：合成要读遮罩文件
                 a = next((a for a in d.get('素材') or [] if t.get('跟踪') and a['名字'] == t['跟踪']['素材']), None)
                 if a: t['文件'] = self.path(a['文件']); t['裁切'] = list(a['裁切'])
@@ -1146,7 +1337,7 @@ class Project:
                           '放大倍数': round(boxes.zoom_of(b['框'], b['方向']), 4), '入点': b['入点'], '出点': b['出点'],
                           '颜色块': [{'编号': c['编号'], '颜色': c['颜色'], '关键帧数': len(boxes.timed_keys(c)),
                                      **({'手画': {'提示帧': sorted(int(k) for k in c['手画']['提示帧']), '跟踪': bool((c.get('遮罩') or {}).get('引用'))}}
-                                        if c.get('手画') else {}), **({'人脸': True} if c.get('人脸') else {})}
+                                        if c.get('手画') else {}), **({'人脸': True} if c.get('人脸') not in (None, False) else {})}
                                     for c in b['颜色块']]} for b in d['导出框']],
                 '导出档案': [{'编号': r['编号'], '平台': r['平台'], '导出框': r['导出框'], '时间': r['时间'],
                             '文件': [s['文件'] for s in r['段']]} for r in d['导出档案']],

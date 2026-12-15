@@ -183,7 +183,7 @@ final class OverlayView: NSView {
 
     override func resetCursorRects() {
         if store?.brushing == true { addCursorRect(bounds, cursor: NSEvent.modifierFlags.contains(.shift) ? Self.minusCursor : Self.plusCursor) }
-        else if store?.tool == .track || store?.tool == .box || store?.tool == .block { addCursorRect(bounds, cursor: .crosshair) }
+        else if store?.pickingKeyColor == true || store?.tool == .track || store?.tool == .box || store?.tool == .block { addCursorRect(bounds, cursor: .crosshair) }
     }
 
     /// 笔刷光标：加号 = 画（加），按住 ⇧ 变减号 = 擦（减）
@@ -233,13 +233,15 @@ final class OverlayView: NSView {
         maskWork?.cancel()
         guard let store, let data = store.data, !store.playing, store.drag == nil else { return }
         let n = store.frame, rev = data.版本
-        let ids = data.导出框.flatMap(\.颜色块).filter { $0.遮罩 != nil }.map(\.编号)
+        let ids = data.导出框.flatMap(\.颜色块).filter { $0.遮罩 != nil || $0.isFace }.map(\.编号)
             .filter { store.masks["\($0)|\(n)"]?.rev != rev }
-        guard !ids.isEmpty else { return }
+        let needBlurTrack = store.inspectorMode == .depth && data.upscale.模糊跟踪?.文件 != nil && store.upscaleBlurMasks[n]?.rev != rev
+        guard !ids.isEmpty || needBlurTrack else { return }
         let w = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let store = self?.store, store.frame == n else { return }
                 for id in ids { await store.fetchMask(block: id, frame: n) }
+                if needBlurTrack { await store.fetchUpscaleBlurMask(frame: n) }
             }
         }
         maskWork = w
@@ -366,13 +368,13 @@ final class OverlayView: NSView {
     /// light = 看预览时的遮罩：1 像素线、铺色很淡、不画核心区（不挡画面）
     private func drawRegion(_ p: Patch, _ i: Int, ctx: CGContext, light: Bool = false) {
         guard let store else { return }
-        let rects = p.regionRects
-        guard !rects.isEmpty else { return }
         let col = light ? Self.patchColors[i % Self.patchColors.count] : NSColor.systemPurple
         let fillA: CGFloat = light ? 0.06 : store.tool == .region ? 0.3 : 0.12, lw: CGFloat = light ? 1 : 2
-        if p.hasEdits, let o = store.outline(for: i, frame: store.frame) {    // 用笔刷改过：画引擎给的真实轮廓
+        if p.hasEdits, let o = store.outline(for: i, frame: store.frame) {    // 用笔刷改过或外部软遮罩：画引擎给的真实轮廓
             drawOutline(o, p, col, fillA, lw, ctx: ctx); return
         }
+        let rects = p.regionRects
+        guard !rects.isEmpty else { return }
         func union(_ rs: [CGRect]) -> CGPath {
             rs.dropFirst().reduce(CGPath(rect: store.toView(rs[0]), transform: nil)) { $0.union(CGPath(rect: store.toView($1), transform: nil)) }
         }
@@ -421,13 +423,41 @@ final class OverlayView: NSView {
                  color: NSColor.systemRed.withAlphaComponent(0.65), ctx: ctx)
     }
 
+    /// 实时绘制人脸涂绿椭圆（60fps 直接由 facePaths 绘制，无需等待网络拉遮罩，且无导出框时也能全画显示）
+    private func drawFaceEllipses(in clipRect: CGRect?, color: NSColor, showUnchecked: Bool, ctx: CGContext) {
+        guard let store, !store.facePaths.isEmpty else { return }
+        let n = store.frame
+        ctx.saveGState()
+        if let clipRect { ctx.clip(to: clipRect) }
+        for fp in store.facePaths {
+            guard let e = fp.ellipse(at: n) else { continue }
+            let er = store.toView(CGRect(x: e.cx - e.a, y: e.cy - e.b, width: e.a * 2, height: e.b * 2))
+            if fp.涂 {
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: er)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.strokeEllipse(in: er)
+                label("#\(fp.编号)", at: CGPoint(x: er.midX - 8, y: max(er.minY - 14, 2)), color: .white)
+            } else if showUnchecked {
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.45).cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.strokeEllipse(in: er)
+                ctx.setLineDash(phase: 0, lengths: [])
+                label("#\(fp.编号)(关)", at: CGPoint(x: er.midX - 16, y: max(er.minY - 14, 2)), color: NSColor.white.withAlphaComponent(0.65))
+            }
+        }
+        ctx.restoreGState()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let store, let data = store.data, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let img = store.toView(CGRect(x: 0, y: 0, width: store.W, height: store.H))
         let n = store.frame
         let sampleShown = store.showsSample || store.layer == .preview        // 看样张、预览时颜色块只画框，不挡画面
         let clean = store.layer == .preview                                  // 看预览：导出框、颜色块全不画，只看合成效果（用户 10-21）
-        if !clean {
+        if !clean && store.inspectorMode == .patch {
         if let b = store.box {   // 选中的导出框外面压暗
             let br = store.toView(rectFor(box: b))
             ctx.saveGState()
@@ -439,10 +469,12 @@ final class OverlayView: NSView {
         for b in data.导出框 {
             let r = store.toView(rectFor(box: b))
             let sel = b.编号 == store.selBox
+            let lw: CGFloat = sel ? 2 : 1
             ctx.setStrokeColor((sel ? NSColor.systemYellow : NSColor.white.withAlphaComponent(0.8)).cgColor)
-            ctx.setLineWidth(sel ? 2 : 1)
+            ctx.setLineWidth(lw)
             ctx.setLineDash(phase: 0, lengths: sel ? [] : [6, 4])
-            ctx.stroke(r)
+            // 框线紧贴在导出像素外沿：放大到像素级时内沿严格对齐导出框像素边界，不遮挡最边上那一排像素
+            ctx.stroke(r.insetBy(dx: -lw / 2, dy: -lw / 2))
             ctx.setLineDash(phase: 0, lengths: [])
             label("\(b.名字)  \(b.方向) 放大 \(String(format: "%.2f", rectFor(box: b).width > 0 ? Double(Geometry.out[b.方向]!.0) / rectFor(box: b).width : 0)) 倍",
                   at: CGPoint(x: r.minX, y: r.minY - 18), color: sel ? .systemYellow : .white)
@@ -450,6 +482,20 @@ final class OverlayView: NSView {
                 let rr = store.toView(rectFor(block: c, frame: n))
                 let (cr, cg, cbl) = Geometry.colors[c.颜色] ?? (1, 0, 0)
                 let fill = NSColor(srgbRed: cr, green: cg, blue: cbl, alpha: store.blockOpacity)
+                if c.isFace {                                        // 人脸涂绿：实时绘制裁剪在导出框内的椭圆（不依赖网络拉 PNG）
+                    if !sampleShown {
+                        if !store.facePaths.isEmpty {
+                            drawFaceEllipses(in: r, color: fill, showUnchecked: c.编号 == store.selBlock, ctx: ctx)
+                        } else if let m = store.masks["\(c.编号)|\(n)"] {
+                            drawMask(m, color: fill, ctx: ctx)
+                        }
+                    }
+                    if c.编号 == store.selBlock {
+                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(1)
+                        ctx.setLineDash(phase: 0, lengths: [3, 3]); ctx.stroke(rr); ctx.setLineDash(phase: 0, lengths: [])
+                    }
+                    continue
+                }
                 if c.遮罩 != nil {                                   // 按遮罩涂 / 手画：画这一帧的真实形状，只在选中时画外接框
                     if !sampleShown {
                         if let m = store.masks["\(c.编号)|\(n)"] { drawMask(m, color: fill, ctx: ctx) }
@@ -461,6 +507,21 @@ final class OverlayView: NSView {
                         ctx.setLineDash(phase: 0, lengths: [3, 3]); ctx.stroke(rr); ctx.setLineDash(phase: 0, lengths: [])
                     }
                     if c.isHand, c.手画?.提示帧["\(n)"] != nil { label("◆", at: CGPoint(x: rr.maxX + 3, y: rr.minY - 2), color: .white) }
+                    if let hf = c.手画?.提示帧["\(n)"] {                   // 遮罩手动跟踪锚点：绿圆=正点，红圆=排除点
+                        for pt in hf.点 ?? [] where pt.count == 2 {
+                            let v = CGPoint(x: store.offset.x + pt[0] * store.zoom, y: store.offset.y + pt[1] * store.zoom)
+                            let cr = CGRect(x: v.x - 6, y: v.y - 6, width: 12, height: 12)
+                            ctx.setFillColor(NSColor.systemGreen.cgColor); ctx.fillEllipse(in: cr)
+                            ctx.setStrokeColor(NSColor.white.cgColor); ctx.setLineWidth(1.8); ctx.strokeEllipse(in: cr)
+                        }
+                        for pt in hf.排除 ?? [] where pt.count == 2 {
+                            let v = CGPoint(x: store.offset.x + pt[0] * store.zoom, y: store.offset.y + pt[1] * store.zoom)
+                            let cr = CGRect(x: v.x - 6, y: v.y - 6, width: 12, height: 12)
+                            ctx.setFillColor(NSColor.systemRed.cgColor); ctx.fillEllipse(in: cr)
+                            ctx.setStrokeColor(NSColor.white.cgColor); ctx.setLineWidth(1.8); ctx.strokeEllipse(in: cr)
+                            ctx.strokeLineSegments(between: [CGPoint(x: v.x - 3, y: v.y), CGPoint(x: v.x + 3, y: v.y)])
+                        }
+                    }
                     continue
                 }
                 if !sampleShown {                                  // 看样张时颜色块只画框，不挡成片
@@ -479,12 +540,42 @@ final class OverlayView: NSView {
                     ctx.setStrokeColor(NSColor.systemGreen.cgColor); ctx.setLineWidth(2)
                     ctx.strokeLineSegments(between: [CGPoint(x: v.x - 9, y: v.y), CGPoint(x: v.x + 9, y: v.y), CGPoint(x: v.x, y: v.y - 9), CGPoint(x: v.x, y: v.y + 9)])
                 }
-                if csel { handles(rr, edges: true, ctx: ctx) }
+                if csel && c.遮罩 == nil && !c.isFace { handles(rr, edges: true, ctx: ctx) }
             }
             if sel && store.selBlock == nil { handles(r, edges: false, ctx: ctx) }
         }
+        // 没有导出框（或尚未挂到任何导出框的整画找脸）：直接全画面实时显示绿脸椭圆
+        let hasFaceBlock = data.导出框.contains { $0.颜色块.contains(where: \.isFace) }
+        if !hasFaceBlock && !sampleShown && !store.facePaths.isEmpty {
+            let fill = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: store.blockOpacity)
+            drawFaceEllipses(in: nil, color: fill, showUnchecked: true, ctx: ctx)
+        }
+        }
+        // 转深度模式：画笔手涂的「模糊保护区（不转深度、只做高斯模糊）」在画布上以半透明青色实时预览
+        if store.inspectorMode == .depth, (data.upscale.路线 ?? "人头模糊") == "人头模糊" {
+            let cyan = NSColor.systemCyan.withAlphaComponent(0.40)
+            if let tm = store.upscaleBlurMasks[n], data.upscale.模糊跟踪?.文件 != nil {
+                drawMask(tm, color: cyan, ctx: ctx)
+            } else if let blurStrokes = data.upscale.模糊笔画, !blurStrokes.isEmpty {
+                ctx.saveGState()
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                for st in blurStrokes {
+                    if let rng = st.范围, rng.count == 2, (n < rng[0] || n > rng[1]) { continue }
+                    let pts = st.点.compactMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil }
+                    guard !pts.isEmpty else { continue }
+                    let fake = Drag(kind: .stroke, start: pts[0], points: pts, erase: st.擦)
+                    if st.擦 { ctx.setBlendMode(.clear) } else { ctx.setBlendMode(.normal) }
+                    drawStroke(fake, size: st.粗, color: cyan, ctx: ctx)
+                }
+                ctx.setBlendMode(.normal)
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            }
         }
         if let d = store.drag, d.kind == .stroke, store.tool == .region {}   // 改替换区的笔画在替换区上面画（见下）
+        else if let d = store.drag, d.kind == .stroke, store.inspectorMode == .depth {
+            drawStroke(d, size: store.brushSize, color: NSColor.systemCyan.withAlphaComponent(0.45), ctx: ctx)
+        }
         else if let d = store.drag, d.kind == .stroke {               // 正在画的这一笔
             let col = (store.block?.isHand == true ? store.block?.颜色 : nil) ?? store.newColor
             let (cr, cg, cbl) = Geometry.colors[col] ?? (1, 0, 0)
@@ -520,7 +611,8 @@ final class OverlayView: NSView {
         }
         if let d = store.drag, d.kind == .newBox || d.kind == .newBlock {
             let r = store.toView(d.rect)
-            ctx.setStrokeColor(NSColor.systemYellow.cgColor); ctx.setLineWidth(1.5); ctx.stroke(r)
+            ctx.setStrokeColor(NSColor.systemYellow.cgColor); ctx.setLineWidth(1.5)
+            ctx.stroke(d.kind == .newBox ? r.insetBy(dx: -0.75, dy: -0.75) : r)
             if d.kind == .newBlock, let (cr, cg, cbl) = Geometry.colors[store.newColor] {
                 ctx.setFillColor(NSColor(srgbRed: cr, green: cg, blue: cbl, alpha: store.blockOpacity).cgColor); ctx.fill(r)
             }
@@ -574,6 +666,10 @@ final class OverlayView: NSView {
         let vp = convert(e.locationInWindow, from: nil)
         guard bounds.contains(vp) else { return }      // 落在画面外的按下（被手势识别延迟转来的）不算
         let p = store.toImage(vp)
+        if store.pickingKeyColor {
+            Task { await store.pickKeyColor(at: p) }
+            return
+        }
         if spaceDown || e.modifierFlags.contains(.option) {
             store.drag = Drag(kind: .pan, start: vp, startOffset: store.offset); return
         }
@@ -586,13 +682,14 @@ final class OverlayView: NSView {
             store.selBox = b.编号
             store.drag = Drag(kind: .newBlock, id: b.编号, start: p, rect: CGRect(origin: p, size: .zero))
         case .track:
-            Task { await store.startTrack(at: p) }
+            let neg = e.modifierFlags.contains(.shift) || e.type == .rightMouseDown
+            Task { await store.startTrack(at: p, neg: neg) }
         case .brush, .region:
             let erase = e.modifierFlags.contains(.shift)
             store.drag = Drag(kind: .stroke, start: p, points: [p], erase: erase)
         case .select:
             // 1 选中颜色块的把手 2 选中导出框的四角 3 颜色块 4 导出框 5 空白处拖动 = 平移
-            if let c = store.block, c.遮罩 == nil {
+            if let c = store.block, c.遮罩 == nil && !c.isFace {
                 let r = c.rect(at: store.frame)
                 if let h = hit(handlePoints(store.toView(r), edges: true), vp) {
                     store.drag = Drag(kind: .resizeBlock, id: c.编号, handle: h, start: p, startRect: r, rect: r); return
@@ -604,7 +701,7 @@ final class OverlayView: NSView {
             for b in data.导出框.reversed() {
                 for c in b.颜色块.reversed() where c.rect(at: store.frame).contains(p) {
                     store.selBox = b.编号; store.selBlock = c.编号
-                    if c.遮罩 != nil {                         // 按遮罩涂 / 手画：形状跟着遮罩，只选中、不拖（拖空白 = 平移）
+                    if c.遮罩 != nil || c.isFace {             // 按遮罩涂 / 手画 / 人脸涂绿：形状跟着遮罩，只选中、不拖（拖空白 = 平移）
                         store.drag = Drag(kind: .pan, start: vp, startOffset: store.offset)
                         Task { await store.refreshPlan() }
                         return
@@ -683,14 +780,23 @@ final class OverlayView: NSView {
         store.drag = d
     }
 
-    /// 锁定比例的框：从 anchor 拉到 p（宽取两个方向里够大的那个），再按引擎的规则规整
+    /// 锁定比例的像素级对齐导出框：锚点先落到原片整数像素边界，先量化宽高为严格比例整数倍，再从锚点往拖动方向展开，防止往左/上拖时锚点角跳动偏移
     private func lockedBox(anchor a: CGPoint, to p: CGPoint, orient: String) -> CGRect {
         guard let store else { return .zero }
         let (ra, rb) = Geometry.ratio[orient]!
-        let w = max(abs(p.x - a.x), abs(p.y - a.y) * CGFloat(ra) / CGFloat(rb))
-        let h = w * CGFloat(rb) / CGFloat(ra)
-        let x = p.x >= a.x ? a.x : a.x - w, y = p.y >= a.y ? a.y : a.y - h
-        return Geometry.normBox(orient, x: x, y: y, w: w, W: store.W, H: store.H)
+        let W = store.W, H = store.H
+        let ax = min(max(0, Int(a.x.rounded(.toNearestOrEven))), W)
+        let ay = min(max(0, Int(a.y.rounded(.toNearestOrEven))), H)
+        let goRight = p.x >= Double(ax), goDown = p.y >= Double(ay)
+        let maxWAvail = goRight ? (W - ax) : ax
+        let maxHAvail = goDown ? (H - ay) : ay
+        let kBound = max(2, min(min(W / ra, H / rb), min(max(2 * ra, maxWAvail) / ra, max(2 * rb, maxHAvail) / rb)))
+        let rawW = max(abs(p.x - Double(ax)), abs(p.y - Double(ay)) * Double(ra) / Double(rb))
+        let k = min(max(2, Int((rawW / Double(ra)).rounded(.toNearestOrEven))), kBound)
+        let bw = ra * k, bh = rb * k
+        let bx = min(max(0, goRight ? ax : ax - bw), W - bw)
+        let by = min(max(0, goDown ? ay : ay - bh), H - bh)
+        return CGRect(x: bx, y: by, width: bw, height: bh)
     }
 
     override func mouseUp(with e: NSEvent) {
@@ -781,6 +887,7 @@ final class OverlayView: NSView {
         case (_, "v"): store.tool = .select
         case (_, "b"): store.tool = .box
         case (_, "c"): store.tool = .block
+        case (_, "t"): store.tool = .track
         case (_, "p"): store.tool = .brush
         case (_, "r"): store.tool = .region
         case (_, "q"): store.reportProblem()
@@ -788,6 +895,7 @@ final class OverlayView: NSView {
         case (_, "."): store.jumpSample(1)
         case (_, "["): store.jumpKey(-1)
         case (_, "]"): store.jumpKey(1)
+        case (_, "?"), (_, "/"): if shift || ch == "?" { store.showShortcuts.toggle() } else { super.keyDown(with: e) }
         default: super.keyDown(with: e)
         }
     }

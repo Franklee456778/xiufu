@@ -51,50 +51,94 @@ def _subpix(res, x, y):
     return x + dx, y + dy
 
 
-def _step(prev, cur, p, R, tmpl):
-    """从 prev 到 cur 跟一步：返回 (新位置, 可信度信息)。"""
+def _step(prev, cur, p, R, tmpl0, tmpl_cur=None):
+    """从 prev 到 cur 跟一步（4 层大窗口金字塔光流 + 起始/近期双模板防漂移防转头跟丢）：返回 (新位置, 有效角点数, 匹配分数, 更新后的近期模板)。"""
     h, w = prev.shape
-    mask = np.zeros_like(prev); cv2.circle(mask, (int(round(p[0])), int(round(p[1]))), int(R), 255, -1)
-    pts = cv2.goodFeaturesToTrack(prev, maxCorners=80, qualityLevel=0.005, minDistance=3, mask=mask, blockSize=5)
+    ix0, iy0 = int(round(p[0])), int(round(p[1]))
+    mask = np.zeros_like(prev)
+    cv2.circle(mask, (min(max(0, ix0), w - 1), min(max(0, iy0), h - 1)), int(max(14, R)), 255, -1)
+    pts = cv2.goodFeaturesToTrack(prev, maxCorners=100, qualityLevel=0.004, minDistance=3, mask=mask, blockSize=5)
     q, good = np.float32(p), 0
-    if pts is not None and len(pts) >= 4:
-        lk = dict(winSize=(21, 21), maxLevel=3, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+    if pts is not None and len(pts) >= 3:
+        lk = dict(winSize=(31, 31), maxLevel=4, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
         nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, cur, pts, None, **lk)
         back, st2, _ = cv2.calcOpticalFlowPyrLK(cur, prev, nxt, None, **lk)
         fb = np.linalg.norm((back - pts).reshape(-1, 2), axis=1)
-        ok = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 0.5)
+        ok = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 1.5)
+        if ok.sum() < 3:
+            ok = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 2.8)
         good = int(ok.sum())
-        if good >= 4:
+        if good >= 3:
             q = np.float32(p) + np.median((nxt - pts).reshape(-1, 2)[ok], axis=0)
-    # 起始帧图样在附近找一下：分数高就以它为准（不累计漂移）
-    th, tw = tmpl.shape; S = 12
-    x0, y0 = int(round(q[0] - tw / 2 - S)), int(round(q[1] - th / 2 - S))
+
+    # 先试起始帧模板（消除长程累积漂移），分数不够（如侧脸/转身形变）再试近期高置信模板
+    th, tw = tmpl0.shape; S = 18
     score = -1.0
-    if x0 >= 0 and y0 >= 0 and x0 + tw + 2 * S <= w and y0 + th + 2 * S <= h:
-        res = cv2.matchTemplate(cur[y0:y0 + th + 2 * S, x0:x0 + tw + 2 * S], tmpl, cv2.TM_CCOEFF_NORMED)
-        _, score, _, (mx, my) = cv2.minMaxLoc(res)
-        if score > 0.8:
-            sx, sy = _subpix(res, mx, my)
-            q = np.float32([x0 + sx + tw / 2, y0 + sy + th / 2])
-    return q, good, float(score)
+    for tmpl, thr in ((tmpl0, 0.78), (tmpl_cur, 0.72)):
+        if tmpl is None or tmpl.shape != (th, tw): continue
+        x0, y0 = int(round(q[0] - tw / 2 - S)), int(round(q[1] - th / 2 - S))
+        if x0 >= 0 and y0 >= 0 and x0 + tw + 2 * S <= w and y0 + th + 2 * S <= h:
+            res = cv2.matchTemplate(cur[y0:y0 + th + 2 * S, x0:x0 + tw + 2 * S], tmpl, cv2.TM_CCOEFF_NORMED)
+            _, sc, _, (mx, my) = cv2.minMaxLoc(res)
+            score = max(score, float(sc))
+            if sc > thr:
+                sx, sy = _subpix(res, mx, my)
+                q = np.float32([x0 + sx + tw / 2, y0 + sy + th / 2])
+                break
+
+    q[0] = min(max(0.0, float(q[0])), float(w - 1))
+    q[1] = min(max(0.0, float(q[1])), float(h - 1))
+    # 当光流角点充足且位置平稳时，滚动刷新近期模板以适应人物缓慢转身
+    if good >= 10 and score > 0.62:
+        qx, qy = int(round(q[0])), int(round(q[1]))
+        y1, x1 = qy - th // 2, qx - tw // 2
+        if 0 <= x1 and 0 <= y1 and x1 + tw <= w and y1 + th <= h:
+            tmpl_cur = cur[y1:y1 + th, x1:x1 + tw].copy()
+    return q, good, float(score), tmpl_cur
 
 
 def track_point(gray, i0, p0, R):
     """gray[i] 是第 i 帧（解码区坐标）。从 i0 的 p0 往两边跟，返回每帧位置 (n, 2) 和可疑标记。"""
     n = len(gray)
-    T = int(max(12, R))
-    x, y = int(round(p0[0])), int(round(p0[1]))
-    tmpl = gray[i0][max(0, y - T):y + T, max(0, x - T):x + T].copy()
+    h, w = gray[0].shape
+    T = int(max(12, min(R, min(h, w) // 4)))
+    x = min(max(T, int(round(p0[0]))), max(T, w - T))
+    y = min(max(T, int(round(p0[1]))), max(T, h - T))
+    tmpl0 = gray[i0][max(0, y - T):min(h, y + T), max(0, x - T):min(w, x + T)].copy()
     pos = np.zeros((n, 2), np.float32); pos[i0] = p0
     bad = np.zeros(n, bool)
     for rng in (range(i0 + 1, n), range(i0 - 1, -1, -1)):
         p = np.float32(p0)
+        tcur = tmpl0
         for i in rng:
             j = i - 1 if rng.step == 1 else i + 1
-            p, good, score = _step(gray[j], gray[i], p, R, tmpl)
+            p, good, score, tcur = _step(gray[j], gray[i], p, R, tmpl0, tcur)
             pos[i] = p
-            bad[i] = good < 4 and score < 0.6
+            bad[i] = good < 3 and score < 0.55
     return pos, bad
+
+
+def track_multi_anchors(gray, anchors, R=28.0):
+    """多帧锚点双向光流融合：anchors = [(帧下标, [x, y]), ...]。
+    两个锚点帧之间由前向轨迹与后向轨迹按距离余弦平滑插值夹击，彻底消除长镜头单向漂移。"""
+    n = len(gray)
+    if not anchors: return None
+    anchors = sorted(anchors, key=lambda x: x[0])
+    trajs = [(k, track_point(gray, k, np.float32(pt), R)[0]) for k, pt in anchors]
+    if len(trajs) == 1:
+        return trajs[0][1]
+    out = np.zeros((n, 2), np.float32)
+    k_first, tr_first = trajs[0]
+    out[:k_first + 1] = tr_first[:k_first + 1]
+    for (k0, tr0), (k1, tr1) in zip(trajs[:-1], trajs[1:]):
+        if k1 <= k0: continue
+        for i in range(k0, k1 + 1):
+            t = (i - k0) / float(k1 - k0)
+            w = 0.5 - 0.5 * math.cos(math.pi * t)
+            out[i] = (1.0 - w) * tr0[i] + w * tr1[i]
+    k_last, tr_last = trajs[-1]
+    out[k_last:] = tr_last[k_last:]
+    return out
 
 
 def simplify(fr, xy, tol=TOL):

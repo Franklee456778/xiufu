@@ -3,6 +3,7 @@
 import { blockRect, normBox, RATIO, COLORS, zoomOf, q, timedKeys } from './api.js';
 
 const HS = 7;      // 把手大小（屏幕像素）
+const r1 = v => Math.round(v * 10) / 10;
 
 export class Viewer {
   constructor(app) {
@@ -41,6 +42,8 @@ export class Viewer {
     this.cv.addEventListener('pointermove', e => this.move(e));
     this.cv.addEventListener('pointerup', e => this.up(e));
     this.cv.addEventListener('pointercancel', () => { this.drag = null; this.draw(); });
+    this.cv.addEventListener('pointerleave', () => { if (this.hover) { this.hover = null; this.draw(); } });
+    this.blurMasks = new Map(); this.blurWant = '';
     this.cv.addEventListener('wheel', e => this.wheel(e), { passive: false });
     this.cv.addEventListener('contextmenu', e => e.preventDefault());
     this.cv.addEventListener('dblclick', () => this.fit());
@@ -247,6 +250,7 @@ export class Viewer {
     const p = this.toImg(e), base = { x0: p[0], y0: p[1], sx: e.clientX, sy: e.clientY, moved: false };
     if (this.spaceDown) this.app.spacePanned = true;
     if (e.button === 1 || e.button === 2 || e.altKey || this.spaceDown) { this.drag = { ...base, kind: 'pan', ox: this.ox, oy: this.oy }; return; }
+    if (S.tool === 'P') { this.drag = { ...base, kind: 'stroke', pts: [[r1(p[0]), r1(p[1])]], erase: e.shiftKey }; this.draw(); return; }
     if (S.tool === 'B') { this.drag = { ...base, kind: 'newBox', orient: S.newOrient }; return; }
     if (S.tool === 'C') {
       if (!this.selBox()) { this.app.toast('先选一个导出框（颜色块画在导出框里）'); this.drag = null; return; }
@@ -285,10 +289,19 @@ export class Viewer {
 
   move(e) {
     const d = this.drag;
-    if (!d) { this.hoverCursor(e); return; }
+    if (!d) {
+      this.hoverCursor(e);
+      if (this.app.S.tool === 'P') { this.hover = this.toImg(e); this.hoverShift = e.shiftKey; this.draw(); }
+      return;
+    }
     if (Math.abs(e.clientX - d.sx) + Math.abs(e.clientY - d.sy) > 3) d.moved = true;
     const p = this.toImg(e), dx = p[0] - d.x0, dy = p[1] - d.y0;
     const { W, H } = this;
+    if (d.kind === 'stroke') {
+      const last = d.pts[d.pts.length - 1], gap = Math.max(2 / this.s, this.app.S.brush / 10);
+      if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= gap) d.pts.push([r1(p[0]), r1(p[1])]);
+      this.hover = p; this.draw(); return;
+    }
     if (d.kind === 'pan') { this.ox = d.ox + e.clientX - d.sx; this.oy = d.oy + e.clientY - d.sy; this.fitMode = false; this.apply(); return; }
     if (d.kind === 'newBox') {
       const [a, b] = RATIO[d.orient];
@@ -320,6 +333,7 @@ export class Viewer {
     const d = this.drag; this.drag = null;
     if (!d) return;
     const S = this.app.S;
+    if (d.kind === 'stroke') { this.pendingStroke = d; this.draw(); await this.app.addBlurStroke(d.pts, d.erase); this.pendingStroke = null; this.draw(); return; }
     if (d.kind === 'pan') { if (!d.moved && d.deselect && S.selBlock !== null) this.app.selectBlock(null); this.draw(); return; }
     if (!d.moved || !d.preview) { this.draw(); return; }
     const pv = d.preview;
@@ -348,6 +362,7 @@ export class Viewer {
     const S = this.app.S;
     if (!S.data) return;
     if (this.spaceDown) { this.cv.style.cursor = 'grab'; return; }
+    if (S.tool === 'P') { this.cv.style.cursor = 'none'; return; }
     if (S.tool !== 'V') { this.cv.style.cursor = 'crosshair'; return; }
     const p = this.toImg(e), sb = this.selBox();
     let c = 'default';
@@ -442,5 +457,72 @@ export class Viewer {
     if (d && d.preview && d.kind === 'newBlock') rect(d.preview, '#fff', 1, [4, 3], `rgba(${COLORS[S.newColor]},.4)`);
     if (d && d.preview && (d.kind === 'blockMove' || d.kind === 'blockResize'))
       label(`${Math.round(d.preview[2])}×${Math.round(d.preview[3])}`, X(d.preview[0]), Y(d.preview[1]));
+
+    // 转深度：手涂模糊区（青色）。跟踪过、而且是按现在的笔画跟踪的 → 画引擎给的这一帧遮罩；否则画笔画本身
+    const up = S.mode === 'depth' && S.up;
+    if (up && (up.设置.路线 || '人头模糊') === '人头模糊') {
+      const strokes = up.设置.模糊笔画 || [], tr = up.设置.模糊跟踪;
+      const m = up.派生.模糊已跟踪 && tr && this.blurMask(n, tr.指纹 || '');
+      if (m) {
+        g.save(); g.globalAlpha = 0.45; g.imageSmoothingEnabled = s < 1;
+        g.drawImage(m.c, X(m.crop[0]), Y(m.crop[1]), m.crop[2] * s, m.crop[3] * s); g.restore();
+      } else if (strokes.length) {
+        this.paintStrokes(g, strokes.filter(st => !st.范围 || (n >= st.范围[0] && n <= st.范围[1])), 0.4);
+      }
+    }
+    const ps = (d && d.kind === 'stroke') ? d : this.pendingStroke;
+    if (ps) this.paintStrokes(g, [{ 粗: S.brush, 擦: false, 点: ps.pts }], ps.erase ? 0.25 : 0.5, ps.erase);
+    if (S.tool === 'P' && this.hover) {                    // 笔刷光标：笔刷大小的圆圈（Shift = 擦，虚线）
+      const r = S.brush * s / 2, cx = X(this.hover[0]), cy = Y(this.hover[1]);
+      g.lineWidth = 1; g.setLineDash(this.hoverShift || (d && d.erase) ? [3, 3] : []);
+      g.strokeStyle = 'rgba(0,0,0,.6)'; g.beginPath(); g.arc(cx, cy, r + 1, 0, 7); g.stroke();
+      g.strokeStyle = '#fff'; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke(); g.setLineDash([]);
+    }
+  }
+
+  /** 按顺序画笔画（擦的那几笔挖掉前面涂的），整层再按透明度盖上 */
+  paintStrokes(g, strokes, alpha, dashed = false) {
+    const s = this.s, dpr = window.devicePixelRatio || 1;
+    const off = this.off || (this.off = document.createElement('canvas'));
+    if (off.width !== this.cv.width || off.height !== this.cv.height) { off.width = this.cv.width; off.height = this.cv.height; }
+    const o = off.getContext('2d');
+    o.setTransform(1, 0, 0, 1, 0, 0); o.clearRect(0, 0, off.width, off.height); o.setTransform(dpr, 0, 0, dpr, 0, 0);
+    o.lineCap = 'round'; o.lineJoin = 'round';
+    for (const st of strokes) {
+      const P = st.点 || []; if (!P.length) continue;
+      o.globalCompositeOperation = st.擦 ? 'destination-out' : 'source-over';
+      o.strokeStyle = o.fillStyle = dashed ? '#FF9F0A' : '#64D2FF';
+      o.lineWidth = st.粗 * s;
+      o.beginPath();
+      if (P.length === 1) { o.arc(this.ox + P[0][0] * s, this.oy + P[0][1] * s, st.粗 * s / 2, 0, 7); o.fill(); continue; }
+      o.moveTo(this.ox + P[0][0] * s, this.oy + P[0][1] * s);
+      for (const q of P.slice(1)) o.lineTo(this.ox + q[0] * s, this.oy + q[1] * s);
+      o.stroke();
+    }
+    o.globalCompositeOperation = 'source-over';
+    g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = alpha; g.drawImage(off, 0, 0); g.restore();
+  }
+
+  /** 跟踪后的手涂模糊区第 n 帧（引擎给灰度 PNG + 裁切），换成青色半透明图缓存起来；还没取到时返回 null 并去取 */
+  blurMask(n, fp) {
+    const key = fp + ':' + n, hit = this.blurMasks.get(key);
+    if (hit) return hit;
+    if (this.playing || this.blurWant === key) return null;
+    this.blurWant = key;
+    const S = this.app.S;
+    fetch(q('/upscale/blur_mask', { dir: S.dir, n }), { credentials: 'same-origin', cache: 'no-store' }).then(async r => {
+      if (!r.ok) return;
+      const crop = (r.headers.get('x-crop') || '').split(',').map(Number);
+      const bmp = await createImageBitmap(await r.blob());
+      const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+      const o = c.getContext('2d'); o.drawImage(bmp, 0, 0);
+      const im = o.getImageData(0, 0, c.width, c.height), a = im.data;
+      for (let i = 0; i < a.length; i += 4) { const v = a[i]; a[i] = 100; a[i + 1] = 210; a[i + 2] = 255; a[i + 3] = v; }
+      o.putImageData(im, 0, 0);
+      if (this.blurMasks.size > 300) this.blurMasks.clear();
+      if (crop.length === 4) this.blurMasks.set(key, { c, crop });
+      if (this.frame === n) this.draw();
+    }).catch(() => {}).finally(() => { if (this.blurWant === key) this.blurWant = ''; });
+    return null;
   }
 }

@@ -27,7 +27,7 @@ class App {
       showRegion: true, dimOutside: true, blockOpacity: LS.get('opacity', 0.6),
       newOrient: '竖', newColor: '红', exportMode: LS.get('exportMode', '自动'), cuts: '', overlap: true,
       bitrate: LS.get('bitrate', '80M'), recent: LS.get('recent', []), connected: false, media: {},
-      mode: LS.get('mode', 'patch'), up: null, upErr: null, upCuts: null, upManual: null,
+      mode: LS.get('mode', 'patch'), brush: LS.get('brush', 40), up: null, upErr: null, upCuts: null, upManual: null,
     };
     document.documentElement.dataset.theme = LS.get('theme', 'dark');
     fillIcons(); this.renderTheme();
@@ -631,7 +631,11 @@ class App {
         ${strokes ? `<div class="row"><span class="hint">手涂模糊区 ${strokes} 笔 · ${der.模糊已跟踪 ? '已跟踪' : '没跟踪'}</span><span class="grow"></span>
           <button data-act="upBlurTrack" ${this.running('upscale_blur_track') ? 'disabled' : ''}>${der.模糊已跟踪 ? '重新跟踪' : '跟踪手涂区'}</button>
           <button data-act="upStrokeClear">清空</button></div>` : ''}
-        <div class="hint">在画面上手涂模糊区放在第 2 期（现在可在 Mac 程序里涂，或让 Claude 加）。</div>
+        <div class="hint">手涂模糊区：涂过的地方不转深度、保留原片只加模糊（比如手、道具、头发边）</div>
+        <div class="row"><button class="tog ${S.tool === 'P' ? 'on' : ''}" data-act="upBrush" title="笔刷（P）；按住 Shift 涂 = 擦掉">笔刷 <span class="kb">P</span></button>
+          <input type="range" min="8" max="300" step="1" value="${S.brush}" data-chg="brush" style="flex:1">
+          <span id="brushPx" class="mono small" style="width:46px;text-align:right">${S.brush} px</span></div>
+        ${S.tool === 'P' ? '<div class="hint">在画面上按住拖动涂；按住 Shift 拖 = 擦掉。涂完点「跟踪手涂区」让它逐帧跟着动。Esc 退出笔刷。</div>' : ''}
         ${masks.length ? `<div class="row"><span class="hint">叠加跟踪遮罩</span><select data-chg="upHead" style="flex:1">
           <option value="" ${headRef ? '' : 'selected'}>不叠加</option>
           ${masks.map(a => { const r = (a.对象 && a.对象.length) ? `${a.名字}#${a.对象[0]}` : a.名字; return `<option value="${esc(r)}" ${r === headRef ? 'selected' : ''}>${esc(r)}</option>`; }).join('')}
@@ -655,6 +659,16 @@ class App {
           ${r.验收图 ? `<button data-act="openRel" data-p="${esc(r.验收图)}">验收图</button>` : ''}
           ${f ? `<button class="ib" data-act="revealRel" data-p="${esc(f)}" title="在资源管理器 / 访达里显示">${icon('search', 13)}</button>` : ''}</div>`; }).join('')}` : ''}`,
       `<button data-act="upRecheck" title="重新检查深度环境和分段">重新检查</button>`);
+  }
+
+  /** 涂完一笔（松开鼠标）：加进转深度的手涂模糊区（路线不是人头模糊就先切过去） */
+  async addBlurStroke(pts, erase) {
+    const S = this.S;
+    if (!pts.length) return;
+    if (S.up && (S.up.设置.路线 || '人头模糊') !== '人头模糊') await this.setUp({ 路线: '人头模糊' });
+    const r = await this.cmd('upscale_stroke_add', { stroke: { 粗: S.brush, 擦: !!erase, 点: pts }, frame: this.viewer.frame });
+    if (r && r.笔数 !== undefined)
+      this.status(`第 ${this.viewer.frame} 帧${erase ? '擦掉了一部分手涂区' : '涂了一笔'}（共 ${r.笔数} 笔）：点「跟踪手涂区」让它逐帧跟着动`);
   }
 
   async commitUpCuts() {
@@ -706,7 +720,7 @@ class App {
         try { const p = await this.upload(pd.file, 'original', dir); this.pendingDrop = null; return this.create(p); }
         catch (e) { return this.alert(e.message); }
       }
-      case 'mode': S.mode = v; LS.set('mode', v); this.renderRight(); this.tl.draw(); if (v === 'depth') { await this.loadUpscale(); this.renderRight(); } return;
+      case 'mode': S.mode = v; LS.set('mode', v); if (v !== 'depth' && S.tool === 'P') S.tool = 'V'; this.renderRight(); this.tl.draw(); if (v === 'depth') { await this.loadUpscale(); this.renderRight(); } return;
       case 'upRecheck': await this.loadUpscale(); this.renderRight(); this.tl.draw(); return this.status('转深度设置已重新检查');
       case 'upRoute': return this.setUp({ 路线: v });
       case 'upIn': case 'upOut': {
@@ -727,6 +741,7 @@ class App {
         return this.commitUpCuts();
       }
       case 'upStrokeClear': return this.cmd('upscale_stroke_clear');
+      case 'upBrush': return this.setTool(S.tool === 'P' ? 'V' : 'P');
       case 'upBlurTrack': return this.job('upscale_blur_track');
       case 'upFolder': return this.reveal(joinPath(S.dir, '提升画质'), true);
       case 'upRun': {
@@ -792,6 +807,7 @@ class App {
     else if (name === 'cuts') { S.cuts = el.value; this.schedulePlan(); }
     else if (name === 'overlap') { S.overlap = el.checked; this.schedulePlan(); }
     else if (name === 'bitrate') { S.bitrate = el.value.trim() || '80M'; LS.set('bitrate', S.bitrate); }
+    else if (name === 'brush') { S.brush = +el.value; LS.set('brush', S.brush); const t = $('#brushPx'); if (t) t.textContent = S.brush + ' px'; this.viewer.draw(); }
     else if (name === 'upLevel') { if (this.chgT) clearTimeout(this.chgT); this.chgT = setTimeout(() => this.setUp({ 模糊档: Math.round(+el.value * 2) / 2 }), 250); }
     else if (name === 'upAuto') this.setUp({ 自动找脸: el.checked });
     else if (name === 'upHead') this.setUp({ 人头: el.value ? { 来源: 'Vision', 整头: el.value } : { 来源: 'Vision' } });
@@ -801,7 +817,7 @@ class App {
   help() {
     const rows = [
       ['空格', '播放 / 暂停（按住拖动 = 平移画面）'], ['J / K / L', '倒放 / 停 / 快放（多按几下加速）'], ['← / →', '上一帧 / 下一帧（加 Shift 跳 10 帧）'],
-      ['Home / End', '首帧 / 末帧'], ['V / B / C', '选择 / 画导出框 / 画颜色块'], ['I / O', '导出框入点 / 出点设到当前帧（加 Alt 清掉）'],
+      ['Home / End', '首帧 / 末帧'], ['V / B / C', '选择 / 画导出框 / 画颜色块'], ['P', '笔刷（转深度的手涂模糊区；Shift 拖 = 擦）'], ['I / O', '导出框入点 / 出点设到当前帧（加 Alt 清掉）'],
       ['Shift+K', '颜色块打关键帧'], ['[ / ]', '上 / 下一个关键帧'], [', / .', '上 / 下一张样张'], ['M', '显示 / 隐藏替换区'],
       ['F', '画面全屏'], ['Delete', '删除选中的颜色块（没选块就删导出框）'], ['Ctrl+Z / Ctrl+Shift+Z', '撤销 / 重做'],
       ['Ctrl+0 / Ctrl+1', '适合窗口 / 100%'], ['滚轮', '以鼠标为中心缩放'], ['右键拖、中键拖、Alt+拖', '平移'], ['Ctrl+N / Ctrl+O', '新建 / 打开工程'],
@@ -833,9 +849,10 @@ class App {
       this.act(el.dataset.act, el);
     });
     document.addEventListener('change', e => { const el = e.target.closest('[data-chg]'); if (el) this.chg(el.dataset.chg, el); });
-    document.addEventListener('input', e => { const el = e.target.closest('[data-chg="opacity"],[data-chg="cuts"]'); if (el) this.chg(el.dataset.chg, el); });
-    window.addEventListener('keydown', e => this.key(e));
+    document.addEventListener('input', e => { const el = e.target.closest('[data-chg="opacity"],[data-chg="cuts"],[data-chg="brush"]'); if (el) this.chg(el.dataset.chg, el); });
+    window.addEventListener('keydown', e => { if (e.key === 'Shift' && this.S.tool === 'P') { this.viewer.hoverShift = true; this.viewer.draw(); } this.key(e); });
     window.addEventListener('keyup', e => {
+      if (e.key === 'Shift' && this.S.tool === 'P') { this.viewer.hoverShift = false; this.viewer.draw(); }
       if (e.code === 'Space' && this.spaceHeld) {
         this.spaceHeld = false; this.viewer.spaceDown = false;
         if (!this.spacePanned) this.viewer.toggle();
@@ -970,6 +987,9 @@ class App {
       case 'KeyV': return this.setTool('V');
       case 'KeyB': return this.setTool('B');
       case 'KeyC': return this.setTool('C');
+      case 'KeyP':
+        if (S.mode !== 'depth') { this.toast('笔刷在右栏「转深度」里用（手画遮罩在第 2 期）'); return; }
+        return this.setTool(S.tool === 'P' ? 'V' : 'P');
       case 'KeyM': S.showRegion = !S.showRegion; $('#regionBtn').classList.toggle('on', S.showRegion); return V.draw();
       case 'KeyF': if (document.fullscreenElement) document.exitFullscreen(); else $('#stage').requestFullscreen().catch(() => {}); return;
       case 'KeyI': case 'KeyO': {

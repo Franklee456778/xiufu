@@ -8,8 +8,11 @@
   本机别的端口上的网页（同站不同源）也带不进来。
 - 网页播放用的 H.264 视频（预览片是 HEVC 10 位，浏览器不保证能播）
 - 系统选文件窗口（网页拿不到文件的真实路径）、在资源管理器 / 访达中显示、用系统程序打开
+- 拖进来的文件：网页只拿得到内容、拿不到路径。原片先按 文件名 + 大小 在常用文件夹里找原文件（找到就直接用，不复制）；
+  补丁、音频把内容传给引擎，存进工程（补丁先放 缓存/拖入/，导入时复制进 补丁/ 后删掉）；原片找不到时，
+  只能复制进用户刚在系统窗口里选的文件夹（别的地方一律不写）
 """
-import hmac, json, mimetypes, os, secrets, subprocess, sys, threading, time
+import hmac, json, mimetypes, os, secrets, shutil, subprocess, sys, threading, time
 
 from . import plat
 
@@ -237,3 +240,103 @@ def open_file(path):
         os.startfile(path)        # noqa: 只开上面几类文件和文件夹
     else:
         subprocess.Popen(['open', path])
+
+
+# ---------- 拖进来的文件 ----------
+
+VIDEO_EXT = {'.mp4', '.mov', '.mxf', '.mkv', '.m4v', '.avi'}
+AUDIO_EXT = {'.wav', '.aif', '.aiff', '.mp3', '.m4a', '.aac', '.flac'}
+PICK_SEC = 600                 # 选文件夹后 10 分钟内可以往里放拖进来的原片
+_picked, _plock = {}, threading.Lock()
+
+
+def remember_picked(paths):
+    """系统窗口里选出来的文件夹：只有这些地方能放拖进来的原片。"""
+    with _plock:
+        for p in paths:
+            if os.path.isdir(p): _picked[os.path.realpath(p)] = time.time()
+
+
+def _picked_ok(folder):
+    with _plock:
+        t = _picked.get(os.path.realpath(folder))
+    return t is not None and time.time() - t < PICK_SEC
+
+
+def safe_name(name, exts):
+    """只取文件名本身（去掉路径、控制字符和 Windows 不许的字符），扩展名要在 exts 里。"""
+    n = os.path.basename(str(name).replace('\\', '/'))
+    n = ''.join(c for c in n if c >= ' ' and c not in '<>:"|?*/').strip().rstrip('.')
+    if not n or n.startswith('.') or len(n) > 200: raise ValueError('文件名不对')
+    ext = os.path.splitext(n)[1].lower()
+    if ext not in exts: raise ValueError(f'这种文件拖不进来：{ext or "没有扩展名"}')
+    return n
+
+
+def _free_name(folder, n):
+    stem, ext = os.path.splitext(n)
+    p, k = os.path.join(folder, n), 1
+    while os.path.exists(p) or os.path.exists(p + '.part'):
+        p = os.path.join(folder, f'{stem}_{k}{ext}'); k += 1
+    return p
+
+
+def upload_dest(kind, base, name):
+    """拖进来的文件存到哪：patch = 工程/缓存/拖入/随机/；audio = 工程/素材/音频/；original = 刚选的文件夹（base）。"""
+    if kind == 'patch': folder, exts = os.path.join(base, '缓存', '拖入', secrets.token_hex(6)), VIDEO_EXT
+    elif kind == 'audio': folder, exts = os.path.join(base, '素材', '音频'), AUDIO_EXT
+    elif kind == 'original':
+        if not os.path.isdir(base) or not _picked_ok(base): raise ValueError('原片只能复制进刚在选文件夹窗口里选的文件夹')
+        folder, exts = base, VIDEO_EXT
+    else: raise ValueError(f'不认识的拖入：{kind}')
+    n = safe_name(name, exts)
+    os.makedirs(folder, exist_ok=True)
+    p = _free_name(folder, n)
+    if not inside(base, p): raise ValueError('文件名不对')
+    return p
+
+
+def drop_clean(base):
+    shutil.rmtree(os.path.join(base, '缓存', '拖入'), ignore_errors=True)
+
+
+SKIP_DIRS = {'node_modules', '缓存', '$RECYCLE.BIN', 'System Volume Information', 'Library', 'AppData', '.git'}
+
+
+def locate(name, size, mtime=None, near=(), limit_sec=4.0, limit_entries=40000):
+    """拖进来的原片在电脑上哪：按 文件名 + 大小 在常用文件夹里找（最近工程旁边、选过的文件夹、桌面、下载、视频、文稿）。
+    改动时间也对得上的优先。返回找到的路径（可能 0 个或几个）。"""
+    name = os.path.basename(str(name)); size = int(size)
+    home = os.path.expanduser('~')
+    roots = []
+    for d in near or []:
+        if isinstance(d, str) and d: roots += [os.path.dirname(d), os.path.dirname(os.path.dirname(d))]
+    with _plock: roots += list(_picked)
+    for sub in ('Desktop', 'Downloads', 'Videos', 'Movies', 'Documents', 'OneDrive/Desktop', 'OneDrive/Documents', 'OneDrive/桌面', 'OneDrive/文档'):
+        roots.append(os.path.join(home, sub))
+    seen_roots, found, n, t0 = set(), {}, 0, time.time()
+    for r in roots:
+        if not r or not os.path.isdir(r): continue
+        rr = os.path.realpath(r)
+        if rr in seen_roots: continue
+        seen_roots.add(rr)
+        stack = [(rr, 0)]
+        while stack:
+            d, depth = stack.pop()
+            try: it = list(os.scandir(d))
+            except OSError: continue
+            for e in it:
+                n += 1
+                if n > limit_entries or time.time() - t0 > limit_sec: break
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if depth < 3 and not e.name.startswith('.') and e.name not in SKIP_DIRS: stack.append((e.path, depth + 1))
+                    elif e.name == name and e.is_file():
+                        st = e.stat()
+                        if st.st_size == size: found[os.path.realpath(e.path)] = st.st_mtime
+                except OSError: continue
+    out = sorted(found)
+    if mtime and len(out) > 1:
+        exact = [p for p in out if abs(found[p] * 1000 - float(mtime)) < 2000]
+        if exact: out = exact
+    return out

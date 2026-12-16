@@ -421,3 +421,61 @@ def test_web_ui_login_cookie_and_file_scope(monkeypatch, proj, tmp_path):
     # 打开文件只开视频、图片、文字
     with pytest.raises(ValueError):
         webui.open_file(__file__)          # .py 不开
+
+
+def test_web_drop_upload_scope(monkeypatch, proj, tmp_path):
+    """拖进来的文件（12-15）：补丁、音频只能存进工程；原片只能复制进刚在系统窗口选的文件夹；
+    文件名里的路径、怪扩展名一律不收；没登录传不进来；按 文件名 + 大小 能找回原片位置。"""
+    from xiufu import webui
+    P, _ = proj
+    monkeypatch.setattr(server, 'E', server.Engine())
+    monkeypatch.setattr(server, 'SERVER_TOKEN', 'sec_tok_123')
+    st = tmp_path / 'state'; st.mkdir()
+    monkeypatch.setattr(server, 'STATE_DIR', str(st))
+    monkeypatch.setattr(webui, '_secret', None)
+    monkeypatch.setattr(webui, '_picked', {})
+    server.E.adopt(P)
+    c = TestClient(server.app, base_url='http://127.0.0.1:47821')
+    data = b'\x00\x00\x00\x18ftypmp42' + b'x' * 1000
+
+    # 没登录：传不进来
+    assert c.post('/web/upload', params={'kind': 'patch', 'name': 'a.mp4', 'dir': P.dir}, content=data).status_code == 403
+    code = c.post('/web/ticket', headers={'X-Xiufu-Token': 'sec_tok_123'}).json()['code']
+    c.get('/web/login', params={'code': code}, follow_redirects=False)
+    same = {'Sec-Fetch-Site': 'same-origin'}
+
+    r = c.post('/web/upload', params={'kind': 'patch', 'name': '补丁 01.mp4', 'dir': P.dir}, content=data, headers=same)
+    assert r.status_code == 200, r.text
+    p = r.json()['路径']
+    assert webui.inside(P.path('缓存/拖入'), p) and open(p, 'rb').read() == data
+    # 文件名带路径：只取名字本身，还是落在工程里
+    r = c.post('/web/upload', params={'kind': 'patch', 'name': '../../../逃出去.mp4', 'dir': P.dir}, content=data, headers=same)
+    assert r.status_code == 200 and webui.inside(P.path('缓存/拖入'), r.json()['路径'])
+    assert not (tmp_path / '逃出去.mp4').exists()
+    for bad in ('a.py', 'a', '.mp4', 'a.exe'):
+        assert c.post('/web/upload', params={'kind': 'patch', 'name': bad, 'dir': P.dir}, content=data, headers=same).status_code == 400
+    assert c.post('/web/upload', params={'kind': 'audio', 'name': 'a.mp4', 'dir': P.dir}, content=data, headers=same).status_code == 400
+    r = c.post('/web/upload', params={'kind': 'audio', 'name': '歌.wav', 'dir': P.dir}, content=b'RIFF', headers=same)
+    assert r.status_code == 200 and webui.inside(P.path('素材/音频'), r.json()['路径'])
+    # dir 不是工程：不收
+    other = tmp_path / '别处'; other.mkdir()
+    assert c.post('/web/upload', params={'kind': 'patch', 'name': 'a.mp4', 'dir': str(other)}, content=data, headers=same).status_code == 400
+
+    # 原片：没选过的文件夹不收；选过的才收
+    assert c.post('/web/upload', params={'kind': 'original', 'name': '原片.mp4', 'dir': str(other)}, content=data, headers=same).status_code == 400
+    webui.remember_picked([str(other)])
+    r = c.post('/web/upload', params={'kind': 'original', 'name': '原片.mp4', 'dir': str(other)}, content=data, headers=same)
+    assert r.status_code == 200 and os.path.dirname(r.json()['路径']) == os.path.realpath(str(other)) or os.path.dirname(r.json()['路径']) == str(other)
+    r2 = c.post('/web/upload', params={'kind': 'original', 'name': '原片.mp4', 'dir': str(other)}, content=data, headers=same)
+    assert r2.json()['路径'] != r.json()['路径']           # 同名不覆盖
+
+    # 清掉拖入的临时文件
+    assert c.post('/web/dropclean', json={'dir': P.dir}, headers=same).status_code == 200
+    assert not os.path.exists(P.path('缓存/拖入'))
+
+    # 找原片：按名字 + 大小
+    orig = P.data['原片']['文件']
+    r = c.post('/web/locate', json={'name': os.path.basename(orig), 'size': os.path.getsize(orig), 'near': [P.dir]}, headers=same)
+    assert os.path.realpath(orig) in r.json()['路径']
+    r = c.post('/web/locate', json={'name': os.path.basename(orig), 'size': 1, 'near': [P.dir]}, headers=same)
+    assert r.json()['路径'] == []

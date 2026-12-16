@@ -6,7 +6,7 @@
 - 工程改动、任务进度通过 /events（WebSocket）推给界面
 运行状态写在 ~/Library/Application Support/视频修复工具/engine.json（端口、进程号、版本）。
 """
-import argparse, asyncio, collections, datetime, glob, hmac, json, os, re, secrets, socket, subprocess, sys, threading, time, urllib.parse, uuid
+import argparse, asyncio, collections, datetime, glob, hmac, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time, urllib.parse, uuid
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi import Request
@@ -965,8 +965,48 @@ def web_media(dir: str, what: str = '代理'):
 
 @app.post('/web/pick')
 def web_pick(b: dict = Body(...)):
-    try: return {'路径': webui.pick(b.get('kind', 'video'), b.get('start') or '')}
+    kind = b.get('kind', 'video')
+    try: r = webui.pick(kind, b.get('start') or '')
     except (ValueError, RuntimeError) as e: raise HTTPException(400, str(e))
+    if kind == 'folder': webui.remember_picked(r)
+    return {'路径': r}
+
+
+@app.post('/web/locate')
+def web_locate(b: dict = Body(...)):
+    """拖进来的原片在电脑上哪（网页拿不到路径）：按文件名 + 大小在常用文件夹里找。"""
+    try: return {'路径': webui.locate(b['name'], int(b['size']), b.get('mtime'), [x for x in (b.get('near') or []) if isinstance(x, str)][:30])}
+    except (KeyError, ValueError, TypeError) as e: raise HTTPException(400, str(e))
+
+
+@app.post('/web/upload')
+async def web_upload(request: Request, kind: str, name: str, dir: str):
+    """拖进来的文件内容存进工程（补丁、音频）或刚选的文件夹（原片）。"""
+    def dest():
+        if kind == 'original': return webui.upload_dest(kind, dir, name)
+        return webui.upload_dest(kind, E.open(dir).dir, name)
+    p = _guard(dest)
+    want = int(request.headers.get('content-length') or 0)
+    if want and want > shutil.disk_usage(os.path.dirname(p)).free - (1 << 30):
+        raise HTTPException(400, '磁盘空间不够放这个文件')
+    tmp, got = p + '.part', 0
+    try:
+        with open(tmp, 'wb') as f:
+            async for chunk in request.stream():
+                f.write(chunk); got += len(chunk)
+        if want and got != want: raise HTTPException(400, '文件没传完整')
+        os.replace(tmp, p)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+    return {'路径': p, '大小': got}
+
+
+@app.post('/web/dropclean')
+def web_dropclean(b: dict = Body(...)):
+    webui.drop_clean(_guard(E.open, b.get('dir', '')).dir)
+    return {'ok': True}
 
 
 @app.post('/web/reveal')

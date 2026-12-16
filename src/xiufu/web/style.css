@@ -226,3 +226,14 @@ ul.warns { margin: 0; padding-left: 18px; color: var(--warn); font-size: 12px; }
   border: .5px solid var(--stroke); border-radius: 3px; padding: 1px 5px; }
 #modal h3 { margin: 0 0 4px; font-size: 14.5px; display: flex; align-items: center; gap: 6px; }
 #engine { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden; }
+
+/* 拖文件进来：整窗盖一层，按区域分（原片 / 补丁 / 音频） */
+#dropOv { position: fixed; inset: 0; z-index: 40; display: flex; gap: 16px; padding: 40px; background: rgba(10,10,12,.72); backdrop-filter: blur(6px); }
+.dz { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border-radius: 10px;
+  border: 2px dashed color-mix(in srgb, var(--hover) 45%, transparent); color: #D8D8D8; background: rgba(40,40,44,.55); text-align: center; padding: 20px; }
+.dz * { pointer-events: none; }
+.dz b { font-size: 17px; font-weight: 600; color: #F2F2F2; }
+.dz span { font-size: 12.5px; color: #A8A8A8; }
+.dz.hot { border-color: #F0F0F0; background: rgba(70,70,76,.7); }
+.dz[hidden] { display: none; }
+.pick-list { display: flex; flex-direction: column; gap: 6px; }

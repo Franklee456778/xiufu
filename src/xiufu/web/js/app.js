@@ -27,6 +27,7 @@ class App {
       showRegion: true, dimOutside: true, blockOpacity: LS.get('opacity', 0.6),
       newOrient: '竖', newColor: '红', exportMode: LS.get('exportMode', '自动'), cuts: '', overlap: true,
       bitrate: LS.get('bitrate', '80M'), recent: LS.get('recent', []), connected: false, media: {},
+      mode: LS.get('mode', 'patch'), up: null, upErr: null, upCuts: null, upManual: null,
     };
     document.documentElement.dataset.theme = LS.get('theme', 'dark');
     fillIcons(); this.renderTheme();
@@ -101,9 +102,23 @@ class App {
     try { S.st = await get('/project/status', { dir: S.dir }); } catch { /* 状态拿不到不影响 */ }
     try { S.preview = await get('/project/preview', { dir: S.dir }); } catch { /* 预览状态拿不到不影响 */ }      // 设置一改，预览就旧了
     try { S.samples = await get('/project/samples', { dir: S.dir }); } catch { /* 同上 */ }
+    await this.loadUpscale();
     this.renderAll();
     this.schedulePlan();
   }
+
+  /** 转深度：设置、分段、深度环境（每次工程改了都重新取） */
+  async loadUpscale() {
+    const S = this.S;
+    if (!S.dir) { S.up = null; return; }
+    try { S.up = await get('/upscale/plan', { dir: S.dir }); S.upErr = null; }
+    catch (e) { S.up = null; S.upErr = e.message; }
+    const cs = S.up && S.up.设置.切分点;
+    S.upCuts = cs && cs.length ? cs.join(', ') : (S.upManual ? (S.upCuts || '') : '');
+    if (S.upManual === null || (cs && cs.length)) S.upManual = !!(cs && cs.length);
+  }
+
+  setUp(params) { return this.cmd('upscale_set', { params }); }
 
   addRecent(dir, shot) {
     const r = this.S.recent.filter(x => !samePath(x.dir, dir));
@@ -176,7 +191,7 @@ class App {
     if (!this.S.dir) return null;
     try {
       const j = await post('/job', { dir: this.S.dir, type, source: SOURCE, args });
-      this.S.jobs[j.id] = j; this.renderJobs();
+      this.S.jobs[j.id] = j; this.renderJobs(); if (this.S.mode === 'depth' && /^upscale/.test(type)) this.renderRight();
       return j;
     } catch (e) { this.alert(`${JOB_NAMES[type] || type}：${e.message}`); return null; }
   }
@@ -198,12 +213,17 @@ class App {
       }
     } else if (m.type === 'progress') {
       const j = S.jobs[m.id];
-      if (j) { j.progress = { done: m.done, total: m.total }; this.renderJobs(); }
+      if (j) {
+        j.progress = { done: m.done, total: m.total }; this.renderJobs();
+        const ub = (j.type === 'upscale' || j.type === 'upscale_blur_track') && $('#upBar');
+        if (ub && m.total) { const pc = Math.round(100 * m.done / m.total); ub.style.width = pc + '%'; $('#upPct').textContent = pc + '%'; }
+      }
     } else if (m.type === 'job') {
       const prev = S.jobs[m.id];
       S.jobs[m.id] = { ...prev, ...m, type: m.job_type || m.type };
       this.renderJobs();
       if (prev && prev.state === m.state) return;
+      if (S.mode === 'depth' && /^upscale/.test(S.jobs[m.id].type || '')) this.renderRight();
       if (S.dir && samePath(m.dir, S.dir)) this.jobFinished(S.jobs[m.id]);
     } else if (m.type === 'preview') {
       if (S.dir && samePath(m.dir, S.dir)) this.loadPreview();
@@ -217,6 +237,8 @@ class App {
     const r = j.result || {};
     if (j.type === 'proxy') await this.loadMedia();
     else if (j.type === 'web') { if (S.layer === 'preview') await this.setLayer('preview'); }
+    else if (j.type === 'upscale') { await this.reload(); this.status('转深度完成：' + ((r.文件 || [])[0] ? baseName(r.文件[0]) : '') + '，记得打开验收图看一遍'); }
+    else if (j.type === 'upscale_blur_track') { await this.reload(); this.status('手涂模糊区跟踪好了'); }
     else if (j.type === 'export') { this.status('导出完成：' + (r.段 || r.文件 || []).length + ' 段'); await this.reload(); }
     else if (j.type === 'solve') {
       const a = r.应用 || {};
@@ -450,7 +472,10 @@ class App {
       return;
     }
     const keep = el.scrollTop;
-    el.innerHTML = [this.cardShot(), this.cardBoxes(), this.cardBlocks(), this.cardExport(), this.cardPatches(), this.cardOutput()].join('');
+    const modeSeg = `<div class="seg" style="display:flex;margin:0 0 12px">${[['patch', 'bandage', '打补丁'], ['depth', 'cube', '转深度']].map(([k, ic, t]) =>
+      `<button class="${S.mode === k ? 'on' : ''}" data-act="mode" data-v="${k}">${icon(ic, 13)}${t}</button>`).join('')}</div>`;
+    el.innerHTML = this.cardShot() + modeSeg + (S.mode === 'depth' ? this.cardDepth()
+      : [this.cardBoxes(), this.cardBlocks(), this.cardExport(), this.cardPatches(), this.cardOutput()].join(''));
     el.scrollTop = keep;
     this.onFrame(this.viewer.frame);
   }
@@ -578,11 +603,72 @@ class App {
         <button class="ib" data-act="revealRel" data-p="${esc(v.文件)}" title="在资源管理器 / 访达里显示">${icon('search', 13)}</button></div>`).join('')}`);
   }
 
+  cardDepth() {
+    const S = this.S, d = S.data, p = S.up, set = p ? p.设置 : {}, der = p ? p.派生 : {};
+    const route = set.路线 || '人头模糊', lvl = set.模糊档 ?? 7, auto = set.自动找脸 !== false;
+    const env = p && p.深度环境, envOk = env && env.可用;
+    const masks = (d.素材 || []).filter(a => (a.种类 || '遮罩') === '遮罩' && (a.画面 || '原片') === '原片');
+    const headRef = (set.人头 || {}).整头 || '';
+    const strokes = (set.模糊笔画 || []).length;
+    const outName = route === '人头模糊' ? '深度模糊' : route === '原片' ? '原片直切' : '深度视频';
+    const job = Object.values(S.jobs).find(j => j.type === 'upscale' && samePath(j.dir, S.dir) && (j.state === 'queued' || j.state === 'running'));
+    const pg = job && job.progress && job.progress.total ? Math.round(100 * job.progress.done / job.progress.total) : 0;
+    const recs = (d.提升画质记录 || []).slice().reverse().slice(0, 4);
+    const rel = Math.max(0, (this.viewer.frame - (der.入点 || 0)) / (S.fps || 24));
+    return this.card('depth', 'cube', '转深度 · 深度模糊', `
+      ${p ? `<div class="row"><span class="dot" style="background:${envOk ? 'var(--good)' : 'var(--warn)'}"></span>
+        <span class="small" style="color:${envOk ? 'var(--text2)' : 'var(--warn)'}">${envOk ? 'Depth-Anything-V2-Small（Apache-2.0）已就绪' : esc(env.问题 || '深度环境还没装')}</span></div>
+        ${!envOk && route !== '原片' ? `<div class="hint">Windows：重新双击「安装.bat」会装上显卡环境（转深度和 SAM 2 共用）；Mac：在终端运行 xiufu depth setup。装好后点右上「重新检查」。</div>` : ''}`
+        : S.upErr ? `<div class="err small">${esc(S.upErr)}</div>` : '<div class="hint">正在读设置…</div>'}
+      <div class="hint">路线</div>
+      <div class="seg" style="display:flex">${[['人头模糊', '人头模糊+深度'], ['全帧深度', '全帧深度'], ['原片', '原片直切']].map(([k, t]) =>
+        `<button class="${route === k ? 'on' : ''}" data-act="upRoute" data-v="${k}" title="${k === '人头模糊' ? '人头保留原片、做模糊，其余转深度（文件名结尾「深度模糊」）' : k === '全帧深度' ? '整幅转深度（有闭眼、犯困等不好的表情时用；结尾「深度视频」）' : '不转深度，直接切原片'}">${t}</button>`).join('')}</div>
+      ${route === '人头模糊' ? `
+        <div class="row"><span class="hint">模糊档</span><input type="range" min="0" max="10" step="0.5" value="${lvl}" data-chg="upLevel" style="flex:1">
+          <span class="mono small" style="width:28px;text-align:right">${lvl}</span></div>
+        ${der.档位说明 ? `<div class="hint">${esc(der.档位说明)}（档 7 就是「模糊7」）</div>` : ''}
+        <label class="chk"><input type="checkbox" data-chg="upAuto" ${auto ? 'checked' : ''}> 自动找人头加模糊</label>
+        ${strokes ? `<div class="row"><span class="hint">手涂模糊区 ${strokes} 笔 · ${der.模糊已跟踪 ? '已跟踪' : '没跟踪'}</span><span class="grow"></span>
+          <button data-act="upBlurTrack" ${this.running('upscale_blur_track') ? 'disabled' : ''}>${der.模糊已跟踪 ? '重新跟踪' : '跟踪手涂区'}</button>
+          <button data-act="upStrokeClear">清空</button></div>` : ''}
+        <div class="hint">在画面上手涂模糊区放在第 2 期（现在可在 Mac 程序里涂，或让 Claude 加）。</div>
+        ${masks.length ? `<div class="row"><span class="hint">叠加跟踪遮罩</span><select data-chg="upHead" style="flex:1">
+          <option value="" ${headRef ? '' : 'selected'}>不叠加</option>
+          ${masks.map(a => { const r = (a.对象 && a.对象.length) ? `${a.名字}#${a.对象[0]}` : a.名字; return `<option value="${esc(r)}" ${r === headRef ? 'selected' : ''}>${esc(r)}</option>`; }).join('')}
+          </select></div>` : ''}` : ''}
+      <div class="hint">处理范围</div>
+      <div class="row"><span class="small">第 ${der.入点 ?? 0}–${der.出点 ?? S.N - 1} 帧</span><span class="grow"></span>
+        <button data-act="upIn" title="入点设到当前帧">入点</button><button data-act="upOut" title="出点设到当前帧">出点</button>
+        <button data-act="upWhole" ${set.范围 ? '' : 'disabled'}>整条</button></div>
+      <div class="hint">分段方式</div>
+      <div class="seg" style="display:flex">${[['整条', false], ['手动分段时间', true]].map(([t, m]) => `<button class="${!!S.upManual === m ? 'on' : ''}" data-act="upSplit" data-v="${m ? 1 : 0}">${t}</button>`).join('')}</div>
+      ${S.upManual ? `<div class="row"><input id="upCuts" data-chg="upCuts" placeholder="切分秒数，如 6 或 6, 14" value="${esc(S.upCuts || '')}" style="flex:1">
+        <button data-act="upCutHere">＋当前 ${rel.toFixed(2)} 秒</button></div>
+        <div class="hint">例：14 秒的片子填 6 → 第 1 段 6 秒、第 2 段 8 秒；多段用逗号隔开，填完按回车。</div>` : ''}
+      ${p ? `<div class="segs">${p.段.map(sg => `<div><span>第 ${sg.段} 段</span><span class="mono">${sg.起帧}–${sg.止帧}</span><span>${Number(sg.时长).toFixed(2)} 秒</span><span class="muted">平台按 ${sg.平台时长} 秒</span></div>`).join('')}</div>
+        ${p.警告 && p.警告.length ? `<ul class="warns">${p.警告.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}` : ''}
+      ${job ? `<div class="row"><span class="small">${job.state === 'queued' ? '排队中' : '转深度中'}</span><div class="bar6" style="flex:1"><i id="upBar" style="width:${pg}%"></i></div><span id="upPct" class="small mono">${pg}%</span></div>`
+        : `<button class="primary big" data-act="upRun" ${!p || (route !== '原片' && !envOk) ? 'disabled' : ''} style="width:100%">生成 ${outName}（.mp4）</button>`}
+      ${recs.length ? `<div class="hairline" style="background:var(--stroke)"></div>
+        <div class="row"><b style="font-size:12.5px">已生成</b><span class="grow"></span><button data-act="upFolder">打开文件夹</button></div>
+        ${recs.map(r => { const f = (r.文件 || [])[0]; return `<div class="file-row"><span class="fn" title="${esc(f || '')}">${esc(f ? baseName(f) : '#' + r.编号)}</span>
+          ${r.验收图 ? `<button data-act="openRel" data-p="${esc(r.验收图)}">验收图</button>` : ''}
+          ${f ? `<button class="ib" data-act="revealRel" data-p="${esc(f)}" title="在资源管理器 / 访达里显示">${icon('search', 13)}</button>` : ''}</div>`; }).join('')}` : ''}`,
+      `<button data-act="upRecheck" title="重新检查深度环境和分段">重新检查</button>`);
+  }
+
+  async commitUpCuts() {
+    const S = this.S, t = (S.upCuts || '').trim(), saved = ((S.up && S.up.设置.切分点) || []).join(', ');
+    if (t === saved) return true;
+    const r = await this.setUp(t ? { 切分点: t, 单段秒数: null } : { 切分点: null, 单段秒数: 0 });
+    return !!r;
+  }
+
   // ---------- 操作 ----------
   async act(name, el) {
     const S = this.S, v = el.dataset.v, b = this.box(), c = this.block(), f = this.viewer.frame;
     switch (name) {
-      case 'new': return this.newProject();
+      case 'new': this.closeModal(); return this.newProject();
       case 'open': return this.openFolder();
       case 'openRecent': return this.open(S.recent[+el.dataset.i].dir);
       case 'forget': S.recent.splice(+el.dataset.i, 1); LS.set('recent', S.recent); return this.renderRecent();
@@ -611,6 +697,44 @@ class App {
       case 'openRel': return this.reveal(joinPath(S.dir, el.dataset.p), true);
       case 'tool': return this.setTool(S.tool === v ? 'V' : v);
       case 'newOrient': S.newOrient = v; return this.renderRight();
+      case 'dropUse': { const p = this.pendingDrop && this.pendingDrop.paths[+el.dataset.i]; this.closeModal(); if (p) return this.create(p); return; }
+      case 'dropCopy': {
+        const pd = this.pendingDrop; this.closeModal();
+        if (!pd) return;
+        const dir = (await this.pick('folder', this.S.recent[0] ? dirName(this.S.recent[0].dir) : ''))[0];
+        if (!dir) return;
+        try { const p = await this.upload(pd.file, 'original', dir); this.pendingDrop = null; return this.create(p); }
+        catch (e) { return this.alert(e.message); }
+      }
+      case 'mode': S.mode = v; LS.set('mode', v); this.renderRight(); this.tl.draw(); if (v === 'depth') { await this.loadUpscale(); this.renderRight(); } return;
+      case 'upRecheck': await this.loadUpscale(); this.renderRight(); this.tl.draw(); return this.status('转深度设置已重新检查');
+      case 'upRoute': return this.setUp({ 路线: v });
+      case 'upIn': case 'upOut': {
+        const der = S.up ? S.up.派生 : { 入点: 0, 出点: S.N - 1 };
+        let a = der.入点, z = der.出点;
+        if (name === 'upIn') a = f; else z = f;
+        if (a > z) { this.toast('入点要在出点前面'); return; }
+        return this.setUp({ 范围: a === 0 && z === S.N - 1 ? null : [a, z] });
+      }
+      case 'upWhole': return this.setUp({ 范围: null });
+      case 'upSplit':
+        S.upManual = v === '1';
+        if (!S.upManual) { S.upCuts = ''; if (S.up && (S.up.设置.切分点 || []).length) return this.setUp({ 切分点: null, 单段秒数: 0 }); }
+        return this.renderRight();
+      case 'upCutHere': {
+        const der = S.up ? S.up.派生 : { 入点: 0 }, t = ((f - der.入点) / (S.fps || 24)).toFixed(2).replace(/\.?0+$/, '');
+        S.upCuts = (S.upCuts || '').trim() ? `${S.upCuts.trim()}, ${t}` : t;
+        return this.commitUpCuts();
+      }
+      case 'upStrokeClear': return this.cmd('upscale_stroke_clear');
+      case 'upBlurTrack': return this.job('upscale_blur_track');
+      case 'upFolder': return this.reveal(joinPath(S.dir, '提升画质'), true);
+      case 'upRun': {
+        if (S.upManual && !(await this.commitUpCuts())) return;
+        const j = await this.job('upscale');
+        if (j) this.status('转深度已开始');
+        return;
+      }
       case 'newColor': S.newColor = v; return this.renderRight();
       case 'selBox': return this.selectBox(+el.dataset.id);
       case 'selBlock': return this.selectBlock(+el.dataset.id);
@@ -668,6 +792,10 @@ class App {
     else if (name === 'cuts') { S.cuts = el.value; this.schedulePlan(); }
     else if (name === 'overlap') { S.overlap = el.checked; this.schedulePlan(); }
     else if (name === 'bitrate') { S.bitrate = el.value.trim() || '80M'; LS.set('bitrate', S.bitrate); }
+    else if (name === 'upLevel') { if (this.chgT) clearTimeout(this.chgT); this.chgT = setTimeout(() => this.setUp({ 模糊档: Math.round(+el.value * 2) / 2 }), 250); }
+    else if (name === 'upAuto') this.setUp({ 自动找脸: el.checked });
+    else if (name === 'upHead') this.setUp({ 人头: el.value ? { 来源: 'Vision', 整头: el.value } : { 来源: 'Vision' } });
+    else if (name === 'upCuts') { S.upCuts = el.value; if (el.type === 'text' && document.activeElement !== el) this.commitUpCuts(); }
   }
 
   help() {
@@ -714,6 +842,97 @@ class App {
       }
     });
     window.addEventListener('beforeunload', () => this.viewer.pause());
+    this.bindDrop();
+  }
+
+  // ---------- 拖文件进来 ----------
+  bindDrop() {
+    const ov = $('#dropOv'), has = e => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes('Files');
+    let depth = 0;
+    const hot = t => ov.querySelectorAll('.dz').forEach(z => z.classList.toggle('hot', z === t));
+    window.addEventListener('dragenter', e => {
+      if (!has(e)) return;
+      e.preventDefault(); depth++;
+      const open = !!this.S.data;
+      ov.querySelector('[data-drop="patch"]').hidden = !open; ov.querySelector('[data-drop="audio"]').hidden = !open;
+      ov.hidden = false;
+    });
+    window.addEventListener('dragover', e => {
+      if (!has(e)) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+      hot(e.target.closest && e.target.closest('.dz'));
+    });
+    window.addEventListener('dragleave', e => { if (!has(e)) return; if (--depth <= 0) { depth = 0; ov.hidden = true; } });
+    window.addEventListener('drop', e => {
+      if (!has(e)) return;
+      e.preventDefault(); depth = 0; ov.hidden = true; hot(null);
+      const z = e.target.closest && e.target.closest('.dz');
+      const dirs = [...e.dataTransfer.items].some(i => i.webkitGetAsEntry && i.webkitGetAsEntry() && i.webkitGetAsEntry().isDirectory);
+      this.dropped([...e.dataTransfer.files], dirs, z ? z.dataset.drop : null);
+    });
+  }
+
+  async dropped(files, dirs, zone) {
+    const S = this.S, ext = f => (f.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+    if (dirs) { this.toast('文件夹拖不进网页：点左上的文件夹图标打开工程'); return; }
+    const vids = files.filter(f => ['.mp4', '.mov', '.mxf', '.mkv', '.m4v', '.avi'].includes(ext(f)));
+    const auds = files.filter(f => ['.wav', '.aif', '.aiff', '.mp3', '.m4a', '.aac', '.flac'].includes(ext(f)));
+    if (!vids.length && !auds.length) { this.toast('只认视频（原片、补丁）和音频'); return; }
+    try {
+      if (auds.length && (zone === 'audio' || !vids.length)) {
+        if (!S.data) { this.toast('先打开或新建一个工程，再拖音频进来'); return; }
+        const p = await this.upload(auds[0], 'audio', S.dir);
+        await this.cmd('audio_set', { file: p });
+        this.status('音频换好了：' + auds[0].name);
+        return;
+      }
+      if (zone === 'patch' && S.data) return await this.dropPatches(vids);
+      if (vids.length > 1) { this.toast('新建工程一次拖一个原片；要导入补丁，拖到「导入补丁」那一格'); return; }
+      await this.dropOriginal(vids[0]);
+    } catch (e) { this.alert(e.message); }
+  }
+
+  /** 把拖进来的文件内容传给引擎（带进度），返回引擎那边存的路径 */
+  upload(file, kind, dir) {
+    return new Promise((ok, fail) => {
+      const x = new XMLHttpRequest();
+      x.open('POST', q('/web/upload', { kind, name: file.name, dir }));
+      x.upload.onprogress = e => { if (e.lengthComputable) this.status(`传入 ${file.name}：${Math.round(100 * e.loaded / e.total)}%`); };
+      x.onload = () => {
+        let j = {}; try { j = JSON.parse(x.responseText); } catch { /* 不是 JSON */ }
+        if (x.status === 200) ok(j.路径); else fail(new Error(x.status === 403 ? '没登录或登录过期了：从图标重新打开' : (j.detail || `传入失败（${x.status}）`)));
+      };
+      x.onerror = () => fail(new Error('传入失败：连不上后台引擎'));
+      x.send(file);
+    });
+  }
+
+  async dropPatches(vids) {
+    const S = this.S;
+    vids.sort((a, b) => a.name.localeCompare(b.name, 'zh', { numeric: true }));
+    const paths = [];
+    for (const f of vids) paths.push(await this.upload(f, 'patch', S.dir));
+    const r = await this.cmd('patch_import', { files: paths });
+    post('/web/dropclean', { dir: S.dir }).catch(() => {});
+    if (!r || r.补丁 === undefined) return;
+    S.selPatch = r.补丁; S.mode = 'patch'; LS.set('mode', 'patch');
+    this.status(`已导入 ${vids.length} 个文件，求解中…`);
+    this.renderRight();
+    await this.job('solve', { patch: r.补丁 });
+  }
+
+  async dropOriginal(f) {
+    this.status(`在常用文件夹里找「${f.name}」…`);
+    const r = await post('/web/locate', { name: f.name, size: f.size, mtime: f.lastModified, near: this.S.recent.map(x => x.dir) });
+    const ps = r.路径 || [];
+    if (ps.length === 1) { this.status(''); return this.create(ps[0]); }
+    this.pendingDrop = { file: f, paths: ps };
+    const gb = f.size >= 1073741824 ? (f.size / 1073741824).toFixed(1) + ' GB' : Math.max(1, Math.round(f.size / 1048576)) + ' MB';
+    this.modal(`<h3>${ps.length ? '找到几个同名同大小的原片' : '没找到这个原片在电脑上的位置'}<span class="grow"></span><button data-act="closeModal">取消</button></h3>
+      ${ps.length ? `<div class="hint">选一个用（不复制）：</div><div class="pick-list">${ps.map((p, i) => `<button data-act="dropUse" data-i="${i}" style="justify-content:flex-start">${esc(p)}</button>`).join('')}</div>`
+        : `<div class="hint" style="margin:6px 0 10px">网页拿不到拖进来文件的路径，只在桌面、下载、视频、文稿和最近工程旁边找过。</div>`}
+      <div class="row" style="margin-top:10px"><button class="primary" data-act="new">在窗口里选原片（不复制）</button>
+        <button data-act="dropCopy" title="把原片复制进选的文件夹，在那里建工程">复制到一个文件夹（${gb}）…</button></div>`);
   }
 
   key(e) {

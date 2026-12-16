@@ -380,7 +380,7 @@ export class Viewer {
       });
     };
     const label = (t, x, y, color = '#fff') => {
-      g.font = '12px system-ui, sans-serif';
+      g.font = '12px -apple-system, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
       const w = g.measureText(t).width + 8;
       g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(x, y - 16, w, 16); g.fillStyle = color; g.fillText(t, x + 4, y - 4);
     };
@@ -395,10 +395,10 @@ export class Viewer {
         for (const r of p.替换区 || []) {
           if (r.length !== 4) continue;
           const rr = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
-          rect(rr, sel ? '#b57cff' : 'rgba(181,124,255,.6)', sel ? 2 : 1);
-          if (f > 0) rect([rr[0] - f, rr[1] - f, rr[2] + 2 * f, rr[3] + 2 * f], 'rgba(181,124,255,.55)', 1, [5, 4]);
+          rect(rr, sel ? '#BF5AF2' : 'rgba(191,90,242,.6)', sel ? 2 : 1);
+          if (f > 0) rect([rr[0] - f, rr[1] - f, rr[2] + 2 * f, rr[3] + 2 * f], 'rgba(191,90,242,.55)', 1, [5, 4]);
         }
-        for (const r of p.核心区 || []) if (r.length === 4) rect([r[0], r[1], r[2] - r[0], r[3] - r[1]], 'rgba(60,220,230,.8)', 1, [2, 3]);
+        for (const r of p.核心区 || []) if (r.length === 4) rect([r[0], r[1], r[2] - r[0], r[3] - r[1]], 'rgba(64,200,224,.85)', 1, [2, 3]);
       });
     }
 
@@ -413,8 +413,8 @@ export class Viewer {
     }
     for (const b of this.boxes()) {
       const r = boxR(b), sel = sb && b.编号 === sb.编号;
-      rect(r, sel ? '#ffcc33' : 'rgba(255,255,255,.75)', sel ? 2 : 1, sel ? null : [6, 4]);
-      label(`${b.名字} · ${b.方向} · ×${zoomOf({ 方向: b.方向, 框: r }).toFixed(2)}`, X(r[0]), Y(r[1]), sel ? '#ffcc33' : '#fff');
+      rect(r, sel ? '#FFD60A' : 'rgba(255,255,255,.8)', sel ? 2 : 1, sel ? null : [6, 4]);
+      label(`${b.名字} · ${b.方向} · ×${zoomOf({ 方向: b.方向, 框: r }).toFixed(2)}`, X(r[0]), Y(r[1]), sel ? '#FFD60A' : '#fff');
       if (sel && S.tool === 'V') handlesAt(r, true);
     }
 
@@ -430,14 +430,14 @@ export class Viewer {
           special ? null : `rgba(${col.join(',')},${S.blockOpacity})`);
         if (special) label(c.手画 ? '手画遮罩（第 2 期）' : c.人脸 !== undefined ? '人脸涂绿（第 2 期）' : '按遮罩涂', X(r[0]), Y(r[1]) + 16);
         if (sel && !special && S.tool === 'V') handlesAt(r, false);
-        if (sel && timedKeys(c).includes(n)) label('◆ 关键帧', X(r[0]), Y(r[1] + r[3]) + 18, '#ffcc33');
+        if (sel && timedKeys(c).includes(n)) label('◆ 关键帧', X(r[0]), Y(r[1] + r[3]) + 18, '#FFD60A');
       }
     }
 
     // 正在画的新框 / 新颜色块
     if (d && d.preview && d.kind === 'newBox') {
-      rect(d.preview, '#ffcc33', 2, [6, 3]);
-      label(`${d.preview[2]}×${d.preview[3]} · ×${zoomOf({ 方向: d.orient, 框: d.preview }).toFixed(2)}`, X(d.preview[0]), Y(d.preview[1]), '#ffcc33');
+      rect(d.preview, '#FFD60A', 2, [6, 3]);
+      label(`${d.preview[2]}×${d.preview[3]} · ×${zoomOf({ 方向: d.orient, 框: d.preview }).toFixed(2)}`, X(d.preview[0]), Y(d.preview[1]), '#FFD60A');
     }
     if (d && d.preview && d.kind === 'newBlock') rect(d.preview, '#fff', 1, [4, 3], `rgba(${COLORS[S.newColor]},.4)`);
     if (d && d.preview && (d.kind === 'blockMove' || d.kind === 'blockResize'))

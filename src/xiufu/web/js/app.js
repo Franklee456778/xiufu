@@ -2,6 +2,7 @@
 import { get, post, events, q, fileUrl, SOURCE, parseFps, timecode, blockRect, timedKeys, esc, baseName, dirName, sepOf, joinPath, zoomOf } from './api.js';
 import { Viewer } from './viewer.js';
 import { Timeline } from './timeline.js';
+import { icon, fillIcons } from './icons.js';
 
 const $ = s => document.querySelector(s);
 const LS = {
@@ -28,6 +29,7 @@ class App {
       bitrate: LS.get('bitrate', '80M'), recent: LS.get('recent', []), connected: false, media: {},
     };
     document.documentElement.dataset.theme = LS.get('theme', 'dark');
+    fillIcons(); this.renderTheme();
     this.viewer = new Viewer(this);
     this.tl = new Timeline(this);
     this.bind();
@@ -50,8 +52,15 @@ class App {
   }
 
   renderEngine() {
-    $('#engine').innerHTML = this.S.connected ? `<span class="okc">●</span> ${esc(this.engineInfo || '引擎')} 已连接`
-      : '<span class="err">●</span> 后台引擎没连上，正在重连…';
+    $('#engine').innerHTML = this.S.connected
+      ? `<span class="dot s" style="background:var(--good)"></span><span>${esc(this.engineInfo || '引擎')} 已连接</span>`
+      : '<span class="dot s" style="background:var(--bad)"></span><span class="err">后台引擎没连上，正在重连…</span>';
+  }
+
+  renderTheme() {
+    const light = document.documentElement.dataset.theme === 'light';
+    $('#themeBtn').innerHTML = icon(light ? 'moon' : 'sun', 15);
+    $('#themeBtn').title = light ? '切换到暗色' : '切换到亮色';
   }
 
   // ---------- 工程 ----------
@@ -180,8 +189,8 @@ class App {
     const S = this.S;
     if (m.source && m.source !== SOURCE) {
       const act = m.cmd || (m.job_type && JOB_NAMES[m.job_type]) || m.action || '调用中';
-      $('#agent').textContent = `正在使用：${m.source}（${act}）`;
-      clearTimeout(this.agentT); this.agentT = setTimeout(() => { $('#agent').textContent = ''; }, 15000);
+      $('#agent').innerHTML = `<span class="okc" style="display:inline-flex;gap:4px;align-items:center">${icon('bolt', 11)}正在使用：${esc(m.source)}（${esc(act)}）</span>`;
+      clearTimeout(this.agentT); this.agentT = setTimeout(() => { $('#agent').innerHTML = ''; }, 15000);
     }
     if (m.type === 'project') {
       if (S.dir && samePath(m.dir, S.dir) && m.rev > S.rev) {
@@ -286,14 +295,16 @@ class App {
 
   setBadge(t) {
     const S = this.S;
-    let s = t;
+    let s = t, cls = '';
     if (!s) {
       if (S.layer === 'preview') s = S.preview && S.preview.预览 && !S.preview.预览.设置没变 ? '预览（旧了）' : '预览';
       else if (S.layer === 'sample' || S.layer === 'diff') {
         s = S.samples && S.samples.帧.includes(this.viewer.frame) ? (S.layer === 'sample' ? '成片样张' : '差分') + (S.samples.设置没变 ? '' : '（旧了）') : '这帧没样张';
       } else s = this.viewer.proxyW && this.viewer.proxyW < this.viewer.W ? '代理（缩小过）' : '代理';
     }
-    $('#srcBadge').textContent = s;
+    if (!S.data) s = '';
+    else if (!cls) cls = /旧了|代理/.test(s) ? 'warn' : /没样张/.test(s) ? 'mute' : '';
+    const el = $('#srcBadge'); el.textContent = s; el.className = 'pill ' + cls;
   }
 
   // ---------- 导出分段 ----------
@@ -352,7 +363,8 @@ class App {
   // ---------- 帧 ----------
   onFrame(n) {
     const S = this.S;
-    $('#tc').textContent = S.data ? `${timecode(n, S.fps, S.data.原片.时间码)}  ·  第 ${n} 帧 / 共 ${S.N} 帧` : '';
+    $('#tc').textContent = S.data ? timecode(n, S.fps, S.data.原片.时间码) : '';
+    $('#tcSub').textContent = S.data ? `第 ${n} 帧 / ${S.N}` : '';
     this.tl.draw(); this.viewer.draw();
     const c = this.block(), kd = $('#keyDel');
     if (kd) kd.disabled = !(c && timedKeys(c).includes(n));
@@ -360,8 +372,8 @@ class App {
     if (ch) ch.textContent = `＋当前 ${(n / S.fps).toFixed(2)} 秒`;
     if (S.layer === 'sample' || S.layer === 'diff') this.setBadge();
   }
-  onPlayState(p) { $('#playBtn').textContent = p ? '⏸' : '▶︎'; if (!p) this.setBadge(); }
-  onZoom(s) { $('#zoomInfo').textContent = this.S.data ? `${Math.round(s * 100)}%` : ''; }
+  onPlayState(p) { $('#playBtn').innerHTML = icon(p ? 'pause' : 'play'); if (!p) this.setBadge(); }
+  onZoom(s) { $('#zoomBtn').textContent = this.S.data ? `${Math.round(s * 100)}%` : '100%'; }
 
   jumpKey(dir) {
     const c = this.block();
@@ -377,44 +389,64 @@ class App {
   }
 
   // ---------- 画界面 ----------
-  renderAll() { this.renderRight(); this.renderLayers(); this.renderRecent(); this.tl.draw(); this.viewer.draw(); this.onFrame(this.viewer.frame); this.setBadge(); }
+  renderAll() { this.renderRight(); this.renderLayers(); this.renderRecent(); this.renderUndo(); this.tl.draw(); this.viewer.draw(); this.onFrame(this.viewer.frame); this.setBadge(); }
+
+  renderUndo() {
+    const u = this.S.data && this.S.data.撤销;
+    $('#undoBtn').disabled = !this.S.data || !!(u && !(u.可撤销 || []).length);
+    $('#redoBtn').disabled = !this.S.data || !!(u && !(u.可重做 || []).length);
+  }
 
   renderRecent() {
     const S = this.S;
-    $('#recent').innerHTML = S.recent.length ? S.recent.map((r, i) => `
-      <div class="item ${S.dir && samePath(r.dir, S.dir) ? 'sel' : ''}" data-act="openRecent" data-i="${i}" title="${esc(r.dir)}">
-        <div style="min-width:0"><div>${esc(r.shot || baseName(r.dir))}</div><div class="path">${esc(r.dir)}</div></div>
-        <span class="x" data-act="forget" data-i="${i}" title="从列表移除（不删文件）">✕</span></div>`).join('')
-      : '<div class="hint">还没有工程</div>';
+    $('#recent').innerHTML = S.recent.length ? S.recent.map((r, i) => {
+      const sub = baseName(dirName(r.dir)) + ' / ' + baseName(r.dir);
+      return `<div class="recent ${S.dir && samePath(r.dir, S.dir) ? 'sel' : ''}" data-act="openRecent" data-i="${i}" title="${esc(r.dir)}">
+        <span class="bar"></span><div style="min-width:0;flex:1"><div class="nm">${esc(r.shot || baseName(dirName(r.dir)))}</div><div class="sub">${esc(sub)}</div></div>
+        <button class="ib x" data-act="forget" data-i="${i}" title="从列表移除（不删磁盘上的工程）">${icon('close', 12)}</button></div>`;
+    }).join('') : '<div class="hint" style="padding:4px 8px">还没有工程：点上面的 ＋ 选原片</div>';
   }
 
   renderJobs() {
     const js = Object.values(this.S.jobs).sort((a, b) => String(b.created || '').localeCompare(String(a.created || '')));
     const live = js.filter(j => j.state === 'queued' || j.state === 'running');
     const recent = js.filter(j => !(j.state === 'queued' || j.state === 'running')).slice(0, 3);
-    $('#jobs').innerHTML = [...live, ...recent].map(j => {
+    const all = [...live, ...recent];
+    $('#jobsWrap').hidden = !all.length;
+    $('#jobs').innerHTML = all.map(j => {
       const p = j.progress && j.progress.total ? Math.round(100 * j.progress.done / j.progress.total) : null;
-      const mine = this.S.dir && samePath(j.dir, this.S.dir);
-      return `<div class="job small"><div class="row" style="margin:0"><b>${esc(JOB_NAMES[j.type] || j.type)}</b>
-        <span class="${j.state === 'failed' ? 'err' : j.state === 'done' ? 'okc' : 'muted'}">${STATES[j.state] || j.state}${p !== null && j.state === 'running' ? ` ${p}%` : ''}${j.queue_position > 1 ? `（第 ${j.queue_position} 个）` : ''}</span>
-        <span class="grow"></span>${live.includes(j) ? `<button data-act="cancel" data-id="${esc(j.id)}" title="取消">✕</button>` : ''}</div>
-        ${mine ? '' : `<div class="path muted">${esc(baseName(j.dir))}</div>`}
-        ${j.source && j.source !== SOURCE ? `<div class="muted">${esc(j.source)} 发起</div>` : ''}
-        ${p !== null && live.includes(j) ? `<div class="bar"><i style="width:${p}%"></i></div>` : ''}</div>`;
-    }).join('') || '<div class="hint">没有任务在跑</div>';
+      const mine = this.S.dir && samePath(j.dir, this.S.dir), on = live.includes(j);
+      const st = j.state === 'running' && p !== null ? `${p}%` : (STATES[j.state] || j.state) + (j.queue_position > 1 ? `（第 ${j.queue_position} 个）` : '');
+      return `<div class="job"><div class="top"><span class="nm">${esc(JOB_NAMES[j.type] || j.type)}</span><span class="grow"></span>
+        <span class="pct ${j.state === 'failed' ? 'err' : j.state === 'done' ? 'okc' : ''}">${esc(st)}</span>
+        ${on ? `<button class="ib" data-act="cancel" data-id="${esc(j.id)}" title="取消">${icon('close', 11)}</button>` : ''}</div>
+        ${mine ? '' : `<div class="sub">${esc(baseName(dirName(j.dir || '')))}</div>`}
+        ${j.source && j.source !== SOURCE ? `<div class="sub">${esc(j.source)} 发起</div>` : ''}
+        ${on ? `<div class="bar6" style="margin-top:3px"><i style="width:${p || 0}%"></i></div>` : ''}</div>`;
+    }).join('');
   }
 
   renderLayers() {
     const S = this.S, pv = S.preview && S.preview.预览 && S.preview.预览.存在, sm = !!S.samples;
-    const ls = [['orig', '原片', true], ['preview', '预览', pv], ['sample', '成片样张', sm], ['diff', '差分', sm]];
-    $('#layers').innerHTML = ls.filter(l => l[2]).map(([k, t]) => `<button class="${S.layer === k ? 'on' : ''}" data-layer="${k}">${t}</button>`).join('');
+    const ls = [['orig', '原片', true], ['preview', '预览', pv], ['sample', '成片样张', sm], ['diff', '差分', sm]].filter(l => l[2]);
+    $('#layers').innerHTML = ls.length > 1 ? ls.map(([k, t]) => `<button class="${S.layer === k ? 'on' : ''}" data-layer="${k}">${t}</button>`).join('') : '';
+    $('#layerCtl').hidden = !S.data;
+    $('#regionBtn').hidden = !(S.data && (S.data.补丁 || []).length);
+  }
+
+  /** 右栏的一张卡片：图标 + 标题 + 右上角操作；点标题收起 / 展开（记住） */
+  card(key, ic, title, body, trailing = '') {
+    const folded = !!LS.get('folded', {})[key];
+    return `<div class="card${folded ? ' folded' : ''}"><div class="card-h">
+      <div class="card-t" data-act="fold" data-v="${key}" title="${folded ? '展开' : '收起'}">${icon(ic, 15)}<span class="tt">${title}</span>${icon('chevron', 10).replace('class="ic"', 'class="ic chev"')}</div>
+      ${trailing}</div><div class="card-b">${body}</div></div>`;
   }
 
   renderRight() {
     const S = this.S, el = $('#right');
     if (!S.data) {
-      el.innerHTML = `<div class="card"><h3>还没打开工程</h3><div class="hint">点左上「＋ 新建」选原片：软件在原片旁边建「修复工程」文件夹。
-        已经有工程的，点「打开」选那个工程文件夹。</div></div>`;
+      el.innerHTML = `<div class="empty">${icon('film', 30)}<div>没有打开工程</div>
+        <div class="hint">点左上的 ＋ 选原片：软件在原片旁边建「修复工程」文件夹。<br>已经有工程的，点文件夹图标选那个工程文件夹。</div></div>`;
       return;
     }
     const keep = el.scrollTop;
@@ -426,52 +458,53 @@ class App {
   cardShot() {
     const S = this.S, d = S.data, o = d.原片, st = S.st || {};
     const lack = st.还差 || [];
-    return `<div class="card"><h3>${esc(d.镜号)}<span class="grow"></span><button data-act="revealDir" title="在资源管理器 / 访达里打开工程文件夹">工程文件夹</button></h3>
-      <div class="kv"><b>原片</b><span title="${esc(o.文件)}">${esc(baseName(o.文件))}</span>
-      <b>画面</b><span>${o.宽}×${o.高} · ${S.fpsTxt} 帧/秒 · ${o.帧数} 帧</span>
-      ${o.时间码 ? `<b>时间码</b><span>${esc(o.时间码)}</span>` : ''}
-      <b>声音</b><span>${d.音频 ? esc(baseName(d.音频)) : '原片自带'}</span></div>
-      ${lack.length ? `<ul class="warns">${lack.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}</div>`;
+    return this.card('shot', 'film', esc(d.镜号), `
+      <div class="fname" title="${esc(o.文件)}">${esc(baseName(o.文件))}</div>
+      <div class="facts"><span>${o.宽}×${o.高}</span><span>${S.fpsTxt} fps</span><span>${o.帧数} 帧</span></div>
+      <div class="hint">${o.时间码 ? `TC ${esc(o.时间码)} · ` : ''}声音：${d.音频 ? esc(baseName(d.音频)) : '原片自带'}</div>
+      ${lack.length ? `<ul class="warns">${lack.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}`,
+      `<button class="ib" data-act="revealDir" title="在资源管理器 / 访达里打开工程文件夹">${icon('folder')}</button>`);
   }
 
   cardBoxes() {
     const S = this.S, bs = S.data.导出框, b = this.box();
-    const seg = ['竖', '横'].map(o => `<button class="${S.newOrient === o ? 'on' : ''}" data-act="newOrient" data-v="${o}">${o}</button>`).join('');
-    return `<div class="card"><h3>导出框<span class="grow"></span><span class="seg">${seg}</span>
-      <button class="${S.tool === 'B' ? 'on' : ''}" data-act="tool" data-v="B" title="在画面上拖出导出框">画框（B）</button></h3>
-      <div class="list">${bs.map(x => `<div class="item ${x.编号 === S.selBox ? 'sel' : ''}" data-act="selBox" data-id="${x.编号}">
-        ${esc(x.名字)} · ${x.方向} · 放大 ×${zoomOf(x).toFixed(2)}<span class="grow"></span><span class="small">${x.颜色块.length ? x.颜色块.length + ' 块' : ''}</span></div>`).join('')}</div>
-      ${b ? `<div class="row small">x <input type="number" id="bx" value="${b.框[0]}"> y <input type="number" id="by" value="${b.框[1]}">
+    const seg = `<span class="seg">${[['竖', '竖 9:16'], ['横', '横 16:9']].map(([o, t]) => `<button class="${S.newOrient === o ? 'on' : ''}" data-act="newOrient" data-v="${o}" title="新画的框用${t}">${o}</button>`).join('')}</span>`;
+    return this.card('boxes', 'box', '导出框', `
+      ${bs.length ? `<div class="list">${bs.map(x => `<div class="tile ${x.编号 === S.selBox ? 'sel' : ''}" data-act="selBox" data-id="${x.编号}">
+        <span>${esc(x.名字)} · ${x.方向}</span><span class="grow"></span><span class="meta">放大 ×${zoomOf(x).toFixed(2)}${x.颜色块.length ? ' · ' + x.颜色块.length + ' 块' : ''}</span></div>`).join('')}</div>` : ''}
+      ${b ? `<div class="row">x <input type="number" id="bx" value="${b.框[0]}"> y <input type="number" id="by" value="${b.框[1]}">
           宽 <input type="number" id="bw" value="${b.框[2]}"> <button data-act="boxApply">对齐</button></div>
         <div class="row"><button data-act="boxOrient">换${b.方向 === '竖' ? '横' : '竖'}版</button>
           <button data-act="boxWhole" ${b.入点 === null && b.出点 === null ? 'disabled' : ''} title="入点出点清掉，整条导出">整条</button>
-          <span class="muted small">入点 ${b.入点 ?? '开头'} · 出点 ${b.出点 ?? '结尾'}</span><span class="grow"></span>
+          <span class="hint">入点 ${b.入点 ?? '开头'} · 出点 ${b.出点 ?? '结尾'}</span><span class="grow"></span>
           <button class="danger" data-act="boxRemove">删除</button></div>
-        <div class="hint">I / O 把入点、出点设到当前帧；时间轴上拖黄色两头也行。</div>`
-        : `<div class="hint">按 B（或上面「画框」）在画面上拖出导出框，比例按竖 9:16 / 横 16:9 锁定。</div>`}</div>`;
+        <div class="hint">I / O 把入点、出点设到当前帧；时间轴第一行拖两头也行。</div>`
+        : `<div class="hint">按 B（或右上「画框」）在画面上拖出导出框，比例按竖 9:16 / 横 16:9 锁定。</div>`}`,
+      seg + `<button class="tog ${S.tool === 'B' ? 'on' : ''}" data-act="tool" data-v="B" title="在画面上拖出导出框（B）">画框<span class="kb">B</span></button>`);
   }
 
   cardBlocks() {
     const S = this.S, b = this.box();
     if (!b) return '';
     const c = this.block();
-    const sw = (k, on) => `<button class="${on ? 'on' : ''}" data-act="${c ? 'blockColor' : 'newColor'}" data-v="${k}"><span class="swatch" style="background:${k === '红' ? '#f00' : k === '黑' ? '#000' : '#0f0'}"></span> ${k}</button>`;
+    const rgb = k => (k === '红' ? '#f00' : k === '黑' ? '#000' : '#0f0');
+    const sw = (k, on) => `<button class="${on ? 'on' : ''}" data-act="${c ? 'blockColor' : 'newColor'}" data-v="${k}"><span class="swatch" style="background:${rgb(k)}"></span>${k}</button>`;
     const kind = x => x.手画 ? '手画遮罩' : (x.人脸 !== undefined && x.人脸 !== null && x.人脸 !== false) ? '人脸涂绿' : timedKeys(x).length ? `${timedKeys(x).length} 个关键帧` : '整段固定';
     const editable = c && !c.手画 && !(c.人脸 !== undefined && c.人脸 !== null && c.人脸 !== false) && !(c.遮罩 && (c.遮罩.引用 || []).length);
-    return `<div class="card"><h3>颜色块<span class="grow"></span>
-      <button class="${S.tool === 'C' ? 'on' : ''}" data-act="tool" data-v="C" title="在导出框里拖出颜色块">画块（C）</button></h3>
-      <div class="list">${b.颜色块.map(x => `<div class="item ${x.编号 === S.selBlock ? 'sel' : ''}" data-act="selBlock" data-id="${x.编号}">
-        <span class="swatch" style="background:${x.颜色 === '红' ? '#f00' : x.颜色 === '黑' ? '#000' : '#0f0'}"></span> #${x.编号}
-        <span class="grow"></span><span class="small">${kind(x)}</span></div>`).join('') || '<div class="hint">这个框里还没有颜色块</div>'}</div>
-      <div class="row">${['红', '黑', '绿'].map(k => sw(k, c ? c.颜色 === k : S.newColor === k)).join('')}</div>
+    return this.card('blocks', 'palette', '颜色块', `
+      ${b.颜色块.length ? `<div class="list">${b.颜色块.map(x => `<div class="tile ${x.编号 === S.selBlock ? 'sel' : ''}" data-act="selBlock" data-id="${x.编号}">
+        <span class="swatch" style="background:${rgb(x.颜色)}"></span><span>#${x.编号}</span>
+        <span class="grow"></span><span class="meta">${kind(x)}</span></div>`).join('')}</div>` : '<div class="hint">这个框里还没有颜色块</div>'}
+      <div class="row"><span class="hint">${c ? '这块的颜色' : '新块的颜色'}</span><span class="seg">${['红', '黑', '绿'].map(k => sw(k, c ? c.颜色 === k : S.newColor === k)).join('')}</span></div>
       ${c ? (editable ? `<div class="row"><button data-act="keySet" title="Shift+K">打关键帧</button>
           <button id="keyDel" data-act="keyRemove">删这帧关键帧</button>
           <button data-act="blockFix" ${timedKeys(c).length ? '' : 'disabled'} title="去掉关键帧，整段固定在现在的位置">整段固定</button>
           <span class="grow"></span><button class="danger" data-act="blockRemove">删除</button></div>
           <div class="hint">拖动、拉边改位置：没关键帧的块整段跟着改；有关键帧的在当前帧打关键帧。[ ] 跳上 / 下一个关键帧。</div>`
         : `<div class="row"><span class="hint">${kind(c)}的颜色块在第 2 期的网页界面里编辑（现在可在 Mac 程序里改，或让 Claude 改）。</span><span class="grow"></span><button class="danger" data-act="blockRemove">删除</button></div>`)
-        : '<div class="hint">按 C 在选中的导出框里拖出颜色块；上面选颜色。</div>'}
-      <div class="row small">显示浓度 <input type="range" min="0.1" max="1" step="0.05" value="${S.blockOpacity}" data-chg="opacity" style="flex:1"></div></div>`;
+        : '<div class="hint">按 C 在选中的导出框里拖出颜色块；颜色在上面选。</div>'}
+      <div class="row"><span class="hint">显示浓度</span><input type="range" min="0.1" max="1" step="0.05" value="${S.blockOpacity}" data-chg="opacity" style="flex:1"></div>`,
+      `<button class="tog ${S.tool === 'C' ? 'on' : ''}" data-act="tool" data-v="C" title="在导出框里拖出颜色块（C）">画块<span class="kb">C</span></button>`);
   }
 
   cardExport() {
@@ -481,20 +514,20 @@ class App {
     const desc = { 自动: '按 Flow 规格自动切：每段不超过 8 秒，段间留 2 秒重叠。', 整条: '一整条导出（H3 等能生成长段的平台）。', 手动: '在填的秒数处切开。' }[S.exportMode];
     const p = S.plan;
     const recs = (S.data.导出档案 || []).filter(r => r.导出框 === b.编号).slice(-2).reverse();
-    return `<div class="card"><h3>导出生成素材</h3>
-      <div class="row"><span class="seg">${modes.map(([k, t]) => `<button class="${S.exportMode === k ? 'on' : ''}" data-act="exportMode" data-v="${k}">${t}</button>`).join('')}</span></div>
+    return this.card('export', 'upload', '导出生成素材', `
+      <div class="seg" style="display:flex">${modes.map(([k, t]) => `<button class="${S.exportMode === k ? 'on' : ''}" data-act="exportMode" data-v="${k}">${t}</button>`).join('')}</div>
       ${S.exportMode === '手动' ? `<div class="row"><input id="cuts" data-chg="cuts" placeholder="切分秒数，如 6, 14" value="${esc(S.cuts)}" style="flex:1">
         <button id="cutHere" data-act="cutHere">＋当前</button></div>
-        <div class="row small"><label class="chk"><input type="checkbox" data-chg="overlap" ${S.overlap ? 'checked' : ''}> 段间留 2 秒重叠（Flow）</label></div>` : ''}
+        <label class="chk"><input type="checkbox" data-chg="overlap" ${S.overlap ? 'checked' : ''}> 段间留 2 秒重叠（Flow）</label>` : ''}
       <div class="hint">${desc}</div>
-      ${S.planErr ? `<div class="err small">${esc(S.planErr)}</div>` : p ? `<div class="small muted">${esc(p.平台)}${p.规格 ? ' · ' + esc(p.规格) : ''} · 放大 ×${Number(p.放大倍数).toFixed(2)}</div>
+      ${S.planErr ? `<div class="err small">${esc(S.planErr)}</div>` : p ? `<div class="hint">${esc(p.平台)}${p.规格 ? ' · ' + esc(p.规格) : ''} · 放大 ×${Number(p.放大倍数).toFixed(2)}</div>
         <div class="segs">${p.段.map(sg => `<div><span>第 ${sg.段} 段</span><span class="mono">${sg.起帧}–${sg.止帧}</span><span>${sg.时长.toFixed(2)} 秒</span>${sg.平台时长 ? `<span class="muted">平台按 ${sg.平台时长} 秒</span>` : ''}</div>`).join('')}</div>
         ${p.警告 && p.警告.length ? `<ul class="warns">${p.警告.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}` : ''}
-      <div class="row">码率 <input id="bitrate" data-chg="bitrate" value="${esc(S.bitrate)}" style="width:70px">
+      <div class="row"><span class="hint">码率</span><input id="bitrate" data-chg="bitrate" value="${esc(S.bitrate)}" style="width:64px">
         <span class="grow"></span><button class="primary" data-act="export" ${this.running('export') ? 'disabled' : ''}>导出素材</button></div>
-      ${recs.map(r => `<div class="small" style="margin-top:6px"><div class="muted">已导出 · ${esc(r.平台)} · ${esc(r.时间)}</div>
-        ${r.段.map(sg => `<div class="row" style="margin:1px 0"><span title="${esc(sg.文件)}" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(baseName(sg.文件))}</span>
-          <button data-act="revealRel" data-p="${esc(sg.文件)}">显示</button></div>`).join('')}</div>`).join('')}</div>`;
+      ${recs.map(r => `<div><div class="hint">已导出 · ${esc(r.平台)} · ${esc(r.时间)}</div>
+        ${r.段.map(sg => `<div class="file-row"><span class="fn" title="${esc(sg.文件)}">${esc(baseName(sg.文件))}</span>
+          <button class="ib" data-act="revealRel" data-p="${esc(sg.文件)}" title="在资源管理器 / 访达里显示">${icon('search', 13)}</button></div>`).join('')}</div>`).join('')}`);
   }
 
   cardPatches() {
@@ -502,11 +535,11 @@ class App {
     const a = (p && p.自动) || {};
     const num = (v, k = 2) => (v === null || v === undefined ? '—' : Number(v).toFixed(k));
     const smooth = p && ((p.衔接 && p.衔接.方式) || '慢衔接') === '慢衔接';
-    return `<div class="card"><h3>补丁<span class="grow"></span><button class="primary" data-act="importPatches" title="选生成回来的补丁（Flow 多段一起选）">导入补丁…</button></h3>
-      <div class="list">${ps.map((x, i) => `<div class="item ${i === S.selPatch ? 'sel' : ''}" data-act="selPatch" data-i="${i}">
-        ${esc(x.名字)}<span class="grow"></span><span class="small">${(x.段 || []).length} 段${x.停用 ? ' · 停用' : ''}</span></div>`).join('')
-        || '<div class="hint">生成平台做好的补丁拿回来后点「导入补丁…」：软件自动改名、认出是哪次导出的、求解，接着出预览。</div>'}</div>
-      ${p ? `<div class="kv" style="margin-top:6px">
+    return this.card('patches', 'bandage', '补丁', `
+      ${ps.length ? `<div class="list">${ps.map((x, i) => `<div class="tile ${i === S.selPatch ? 'sel' : ''}" data-act="selPatch" data-i="${i}">
+        <span>${esc(x.名字)}</span><span class="grow"></span><span class="meta">${(x.段 || []).length} 段${x.停用 ? ' · 停用' : ''}</span></div>`).join('')}</div>`
+        : '<div class="hint">生成平台做好的补丁拿回来后点「导入补丁…」：软件自动改名、认出是哪次导出的、求解，接着出预览。</div>'}
+      ${p ? `<div class="kv">
           <b>对齐</b><span>${esc(a.对齐方式 || (this.running('solve') ? '求解中…' : '还没求解'))}</span>
           <b>接缝可见度</b><span>${num(a.接缝可见度)}${a.最差一段 !== undefined ? `（最差一段 ${num(a.最差一段)}）` : ''}</span>
           <b>调色</b><span>${esc(a.调色说明 || a.调色 || '—')}</span>
@@ -514,13 +547,14 @@ class App {
           ${a.顺带换掉别人 ? `<b>顺带换掉别人</b><span class="warn">${num(a.顺带换掉别人)}</span>` : ''}
           ${p.范围 ? `<b>只用</b><span>第 ${p.范围[0]}–${p.范围[1]} 帧 <button data-act="patchWhole">整段都用</button></span>` : ''}</div>
         ${(a.测量警告 || []).length ? `<ul class="warns">${a.测量警告.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
-        ${(p.段 || []).length > 1 ? `<div class="row small">多段衔接 <span class="seg">
+        ${(p.段 || []).length > 1 ? `<div class="row"><span class="hint">多段衔接</span><span class="seg">
           <button class="${smooth ? 'on' : ''}" data-act="join" data-v="慢衔接">光流平滑</button>
           <button class="${smooth ? '' : 'on'}" data-act="join" data-v="叠化">交叉叠化</button></span></div>` : ''}
         <div class="row"><button data-act="solve" ${this.running('solve') ? 'disabled' : ''}>重新求解</button>
           <button data-act="patchToggle">${p.停用 ? '启用' : '停用'}</button>
           ${a.证据图 ? `<button data-act="openRel" data-p="${esc(a.证据图)}">证据图</button>` : ''}</div>
-        <div class="hint">替换区（紫框）由求解自动定；时间轴上拖紫条两头只用一段，拖中间整体挪。</div>` : ''}</div>`;
+        <div class="hint">替换区（紫框）由求解自动定；时间轴第四行拖两头只用一段，拖中间整体挪。</div>` : ''}`,
+      `<button class="primary" data-act="importPatches" title="选生成回来的补丁（Flow 多段一起选）">导入补丁…</button>`);
   }
 
   cardOutput() {
@@ -528,17 +562,20 @@ class App {
     const fresh = pv && pv.存在 && pv.设置没变, reviewed = rv && rv.设置没变;
     const vers = (S.data.成片 || []).slice().reverse().slice(0, 4);
     const sm = S.samples;
-    return `<div class="card"><h3>预览和出片</h3>
-      <div class="small ${fresh ? (reviewed ? 'okc' : '') : 'warn'}">${!pv || !pv.存在 ? '还没出预览' : fresh ? (reviewed ? '预览是最新的，已看过 ✓' : '预览是最新的，还没看') : '预览旧了：设置改过，重出一条'}</div>
+    const stTxt = !pv || !pv.存在 ? '还没出预览' : fresh ? (reviewed ? '预览是最新的，已看过' : '预览是最新的，还没看') : '预览旧了：设置改过，重出一条';
+    const stCol = !pv || !pv.存在 ? 'var(--text3)' : fresh ? (reviewed ? 'var(--good)' : 'var(--text2)') : 'var(--warn)';
+    return this.card('output', 'playRect', '预览和出片', `
+      <div class="row state"><span class="dot" style="background:${stCol}"></span><span style="color:${stCol === 'var(--text2)' ? 'var(--text)' : stCol}">${stTxt}</span></div>
       <div class="row"><button data-act="preview" ${this.running('preview') ? 'disabled' : ''}>${pv && pv.存在 ? '重出预览' : '出预览'}</button>
         <button data-act="viewPreview" ${pv && pv.存在 ? '' : 'disabled'}>看预览</button>
         <button data-act="reviewed" ${fresh && !reviewed ? '' : 'disabled'} title="整段看过了、没问题，记下来">看过了，没问题</button></div>
       <div class="row"><button data-act="samples" ${this.running('samples') ? 'disabled' : ''} title="开头、四分点、结尾和当前帧">渲样张</button>
-        <span class="small muted">${sm ? `${sm.帧.length} 帧${sm.设置没变 ? '' : '（旧了）'} · , . 跳上 / 下一张` : ''}</span></div>
-      <div class="row"><button class="primary" data-act="full" ${this.running('full') ? 'disabled' : ''}>出成片（H.265 10 位）</button>
+        <span class="hint">${sm ? `${sm.帧.length} 帧${sm.设置没变 ? '' : '（旧了）'} · , . 跳上 / 下一张` : ''}</span></div>
+      <div class="row"><button class="primary big" data-act="full" ${this.running('full') ? 'disabled' : ''}>出成片（H.265 10 位）</button>
         ${pv && !reviewed ? '<span class="small warn">还没确认看过预览</span>' : ''}</div>
-      ${vers.map(v => `<div class="row small"><span style="flex:1">V${v.V} · ${esc(baseName(v.文件))}<span class="muted"> ${esc(v.时间 || '')}</span></span>
-        <button data-act="openRel" data-p="${esc(v.文件)}">播放</button><button data-act="revealRel" data-p="${esc(v.文件)}">显示</button></div>`).join('')}</div>`;
+      ${vers.map(v => `<div class="file-row"><span class="fn" title="${esc(v.文件)}">V${v.V} · ${esc(baseName(v.文件))}<span class="muted"> ${esc(v.时间 || '')}</span></span>
+        <button class="ib" data-act="openRel" data-p="${esc(v.文件)}" title="播放">${icon('play', 12)}</button>
+        <button class="ib" data-act="revealRel" data-p="${esc(v.文件)}" title="在资源管理器 / 访达里显示">${icon('search', 13)}</button></div>`).join('')}`);
   }
 
   // ---------- 操作 ----------
@@ -550,18 +587,25 @@ class App {
       case 'openRecent': return this.open(S.recent[+el.dataset.i].dir);
       case 'forget': S.recent.splice(+el.dataset.i, 1); LS.set('recent', S.recent); return this.renderRecent();
       case 'cancel': return post(`/job/${encodeURIComponent(el.dataset.id)}/cancel`).catch(e => this.alert(e.message));
-      case 'theme': { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; LS.set('theme', t); this.tl.draw(); return; }
+      case 'theme': { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; LS.set('theme', t); this.renderTheme(); this.tl.draw(); return; }
+      case 'fold': {
+        const f = LS.get('folded', {}); f[v] = !f[v]; LS.set('folded', f);
+        el.closest('.card').classList.toggle('folded', !!f[v]); return;
+      }
+      case 'zoomMenu': $('#zoomMenu').hidden = !$('#zoomMenu').hidden; return;
+      case 'z200': $('#zoomMenu').hidden = true; return this.viewer.zoomTo(2);
+      case 'toggleRegion': S.showRegion = !S.showRegion; $('#regionBtn').classList.toggle('on', S.showRegion); return this.viewer.draw();
       case 'help': return this.help();
       case 'undo': return this.cmd('undo');
       case 'redo': return this.cmd('redo');
-      case 'fit': return this.viewer.fit();
-      case 'z100': return this.viewer.zoomTo(1);
+      case 'fit': $('#zoomMenu').hidden = true; return this.viewer.fit();
+      case 'z100': $('#zoomMenu').hidden = true; return this.viewer.zoomTo(1);
       case 'first': this.viewer.pause(); return this.viewer.seek(0);
       case 'last': this.viewer.pause(); return this.viewer.seek(S.N - 1);
       case 'prev': this.viewer.pause(); return this.viewer.seek(f - 1);
       case 'next': this.viewer.pause(); return this.viewer.seek(f + 1);
       case 'play': return this.viewer.toggle();
-      case 'mute': this.viewer.video.muted = !this.viewer.video.muted; $('#muteBtn').textContent = this.viewer.video.muted ? '🔇' : '🔊'; return;
+      case 'mute': this.viewer.video.muted = !this.viewer.video.muted; $('#muteBtn').innerHTML = icon(this.viewer.video.muted ? 'mute' : 'sound'); return;
       case 'revealDir': return this.reveal(S.dir, true);
       case 'revealRel': return this.reveal(joinPath(S.dir, el.dataset.p));
       case 'openRel': return this.reveal(joinPath(S.dir, el.dataset.p), true);
@@ -651,6 +695,7 @@ class App {
   // ---------- 事件绑定、快捷键 ----------
   bind() {
     document.addEventListener('click', e => {
+      if (!e.target.closest('.menu-wrap')) $('#zoomMenu').hidden = true;
       const el = e.target.closest('[data-act],[data-tool],[data-layer]');
       if (!el) { if (e.target === $('#modal')) this.closeModal(); return; }
       if (el.dataset.tool) return this.setTool(el.dataset.tool);
@@ -661,7 +706,6 @@ class App {
     });
     document.addEventListener('change', e => { const el = e.target.closest('[data-chg]'); if (el) this.chg(el.dataset.chg, el); });
     document.addEventListener('input', e => { const el = e.target.closest('[data-chg="opacity"],[data-chg="cuts"]'); if (el) this.chg(el.dataset.chg, el); });
-    $('#showRegion').addEventListener('change', e => { this.S.showRegion = e.target.checked; this.viewer.draw(); });
     window.addEventListener('keydown', e => this.key(e));
     window.addEventListener('keyup', e => {
       if (e.code === 'Space' && this.spaceHeld) {
@@ -707,7 +751,7 @@ class App {
       case 'KeyV': return this.setTool('V');
       case 'KeyB': return this.setTool('B');
       case 'KeyC': return this.setTool('C');
-      case 'KeyM': S.showRegion = !S.showRegion; $('#showRegion').checked = S.showRegion; return V.draw();
+      case 'KeyM': S.showRegion = !S.showRegion; $('#regionBtn').classList.toggle('on', S.showRegion); return V.draw();
       case 'KeyF': if (document.fullscreenElement) document.exitFullscreen(); else $('#stage').requestFullscreen().catch(() => {}); return;
       case 'KeyI': case 'KeyO': {
         const b = this.box();

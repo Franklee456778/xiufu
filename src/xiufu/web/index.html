@@ -11,55 +11,63 @@
 <body>
 <div id="app">
   <aside id="left">
-    <div class="sec-title">镜头 <span class="grow"></span>
-      <button data-act="new" title="选原片新建工程（⌘N / Ctrl+N）">＋ 新建</button>
-      <button data-act="open" title="打开工程文件夹（⌘O / Ctrl+O）">打开</button>
+    <div class="side-head">
+      <span class="side-title">镜头</span><span class="grow"></span>
+      <button class="ib" data-act="new" title="新建：选原片（Ctrl+N）"><i data-ic="plus"></i></button>
+      <button class="ib" data-act="open" title="打开已有工程文件夹（Ctrl+O）"><i data-ic="folder"></i></button>
     </div>
     <div id="recent"></div>
-    <div class="sec-title">正在跑</div>
-    <div id="jobs"></div>
     <div class="grow"></div>
-    <div id="agent" class="muted small"></div>
-    <div id="engine" class="small"></div>
-    <div class="row small"><button data-act="theme" title="亮色 / 暗色">亮 / 暗</button><button data-act="help" title="快捷键（?）">快捷键</button></div>
+    <div id="jobsWrap" hidden><div class="hairline"></div><div class="side-sub">正在跑</div><div id="jobs"></div></div>
+    <div class="hairline"></div>
+    <div class="side-foot">
+      <div id="agent"></div>
+      <div class="engine-row"><span id="engine"></span><span class="grow"></span>
+        <button class="ib" data-act="help" title="全部快捷键（?）"><span class="kb">?</span></button></div>
+    </div>
   </aside>
 
   <main id="center">
     <div id="toolbar">
       <div class="seg" id="tools">
-        <button data-tool="V" title="选择、移动（V）">选择</button>
-        <button data-tool="B" title="画导出框（B）">导出框</button>
-        <button data-tool="C" title="画颜色块（C）">颜色块</button>
+        <button data-tool="V" title="选择、移动（V）"><i data-ic="cursor"></i>选择<span class="kb">V</span></button>
+        <button data-tool="B" title="画导出框（B）"><i data-ic="box"></i>导出框<span class="kb">B</span></button>
+        <button data-tool="C" title="画颜色块（C）"><i data-ic="block"></i>颜色块<span class="kb">C</span></button>
       </div>
-      <div class="seg" id="layers"></div>
-      <label class="chk" title="显示替换区（M）"><input type="checkbox" id="showRegion" checked> 替换区</label>
       <span class="grow"></span>
-      <span id="srcBadge" class="badge"></span>
-      <button data-act="undo" title="撤销（Ctrl+Z）">↶</button>
-      <button data-act="redo" title="重做（Ctrl+Shift+Z）">↷</button>
-      <button data-act="fit" title="适合窗口（Ctrl+0）">适合</button>
-      <button data-act="z100" title="100%（Ctrl+1）">100%</button>
+      <div class="transport">
+        <button class="ib" data-act="first" title="第一帧（Home）"><i data-ic="first"></i></button>
+        <button class="ib" data-act="prev" title="上一帧（←）"><i data-ic="prev"></i></button>
+        <button class="ib" data-act="play" id="playBtn" title="播放 / 暂停（空格，J/K/L）"><i data-ic="play"></i></button>
+        <button class="ib" data-act="next" title="下一帧（→）"><i data-ic="next"></i></button>
+        <button class="ib" data-act="last" title="最后一帧（End）"><i data-ic="last"></i></button>
+        <button class="ib" data-act="mute" id="muteBtn" title="声音"><i data-ic="mute"></i></button>
+      </div>
+      <div class="tc"><div id="tc" class="mono"></div><div id="tcSub"></div></div>
+      <span class="grow"></span>
+      <span id="srcBadge" class="pill"></span>
+      <div class="menu-wrap"><button class="sm" data-act="zoomMenu" id="zoomBtn" title="缩放">100%</button>
+        <div class="menu" id="zoomMenu" hidden>
+          <button data-act="fit">适合窗口<span class="kb">Ctrl 0</span></button>
+          <button data-act="z100">100%<span class="kb">Ctrl 1</span></button>
+          <button data-act="z200">200%</button>
+        </div></div>
+      <button class="ib" data-act="undo" id="undoBtn" title="撤销（Ctrl+Z）"><i data-ic="undo"></i></button>
+      <button class="ib" data-act="redo" id="redoBtn" title="重做（Ctrl+Shift+Z）"><i data-ic="redo"></i></button>
+      <button class="ib" data-act="theme" id="themeBtn" title="亮色 / 暗色"></button>
     </div>
+    <div class="hairline"></div>
     <div id="stage" tabindex="0">
       <video id="video" muted playsinline preload="auto"></video>
       <img id="layerImg" alt="">
       <img id="origImg" alt="">
       <canvas id="overlay"></canvas>
       <div id="stageMsg"></div>
-    </div>
-    <div id="transport">
-      <button data-act="first" title="首帧（Home）">⏮</button>
-      <button data-act="prev" title="上一帧（←）">◀︎</button>
-      <button data-act="play" id="playBtn" title="播放 / 暂停（空格）">▶︎</button>
-      <button data-act="next" title="下一帧（→）">▶︎|</button>
-      <button data-act="last" title="末帧（End）">⏭</button>
-      <button data-act="mute" id="muteBtn" title="声音">🔇</button>
-      <span id="tc" class="mono"></span>
-      <span class="grow"></span>
-      <span id="zoomInfo" class="muted small mono"></span>
+      <div id="layerCtl"><div class="seg" id="layers"></div>
+        <button class="sm tog on" data-act="toggleRegion" id="regionBtn" title="替换区（紫）、羽化带（虚线）（M）">替换区<span class="kb">M</span></button></div>
     </div>
     <canvas id="timeline"></canvas>
-    <div id="status" class="small"></div>
+    <div id="status"></div>
   </main>
 
   <aside id="right"></aside>
